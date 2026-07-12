@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#e9e4d8" />
+    <title>DLDL — Music Downloader</title>
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <script>
+      try {
+        const savedTheme = localStorage.getItem("dldl.theme");
+        if (savedTheme === "light" || savedTheme === "dark") {
+          document.documentElement.dataset.theme = savedTheme;
+        }
+      } catch (_) {}
+    </script>
+    <link rel="stylesheet" href="/styles.css?v=shared-ui-sync-25" />
+  </head>
+  <body>
+    <canvas id="ambient-noise" aria-hidden="true"></canvas>
+    <section id="access-gate" class="access-gate" aria-labelledby="access-title" hidden>
+      <form id="access-form" class="access-panel">
+        <header class="access-masthead">
+          <div class="brand-lockup">
+            <strong>DLDL</strong>
+            <span>MP3 DOWNLOADER</span>
+          </div>
+        </header>
+        <div class="access-content">
+          <p class="eyebrow">ACCESS</p>
+          <h2 id="access-title">输入邀请码</h2>
+          <p class="access-description">请输入分享者提供的邀请码</p>
+          <label class="visually-hidden" for="invite-code">邀请码</label>
+          <input id="invite-code" type="password" autocomplete="current-password" placeholder="邀请码" required />
+          <button type="submit">进入 DLDL</button>
+          <p id="access-feedback" role="status" aria-live="polite"></p>
+        </div>
+      </form>
+    </section>
+    <main class="shell">
+      <article class="app-card">
+        <header class="masthead">
+          <div class="brand-lockup">
+            <h1>DLDL</h1>
+            <span>MP3 DOWNLOADER</span>
+          </div>
+          <div class="theme-switcher" role="group" aria-label="外观主题">
+            <button type="button" data-theme-value="system" aria-pressed="true">系统</button>
+            <button type="button" data-theme-value="light" aria-pressed="false">亮</button>
+            <button type="button" data-theme-value="dark" aria-pressed="false">暗</button>
+          </div>
+        </header>
+
+        <div class="workspace">
+          <section class="deck input-deck" data-drop="false" aria-labelledby="tool-title">
+          <div class="drop-overlay" aria-hidden="true" hidden>把歌曲链接放在这里</div>
+          <h2 id="tool-title" class="deck-intro">粘贴音乐链接，生成 MP3</h2>
+          <ul class="platform-strip" aria-label="支持的平台">
+            <li>Spotify</li>
+            <li>网易云音乐</li>
+            <li>YouTube Music</li>
+            <li>其他单曲链接</li>
+          </ul>
+
+          <form id="prepare-form" aria-busy="false">
+            <label class="visually-hidden" for="track-url">音乐单曲链接</label>
+            <p id="url-hint" class="url-hint-top">请使用歌曲页面，不支持歌单或专辑链接。</p>
+            <div class="url-control">
+              <input
+                id="track-url"
+                name="track-url"
+                type="url"
+                inputmode="url"
+                autocomplete="url"
+                placeholder="https://open.spotify.com/track/..."
+                aria-describedby="url-hint url-feedback"
+                required
+              />
+              <button id="paste-button" class="paste-button" type="button">粘贴</button>
+            </div>
+            <div class="url-meta-row">
+              <p id="url-feedback" class="url-feedback" data-tone="neutral" aria-live="polite">等待链接</p>
+            </div>
+
+            <div class="advanced-options">
+              <div class="advanced-heading">
+                <span class="advanced-label">高级选项</span>
+                <small>通常不需要填写</small>
+                <button id="advanced-toggle" class="advanced-toggle" type="button" aria-expanded="false" aria-controls="advanced-body" aria-label="展开高级选项">+</button>
+              </div>
+              <div id="advanced-body" class="advanced-body" aria-hidden="true">
+                <div class="advanced-body-inner">
+                  <label class="field-label" for="search-query">手动补充歌名和歌手</label>
+                  <input id="search-query" name="search-query" type="text" placeholder="例如：Plastic Love 竹内まりや" />
+                  <p class="field-hint">只有自动匹配失败时才使用，它会帮助系统重新搜索候选歌曲。</p>
+                  <div class="audio-option-grid" aria-label="音频输出选项">
+                    <label class="audio-option" for="audio-bitrate">
+                      <span>音质</span>
+                      <select id="audio-bitrate" name="audio-bitrate">
+                        <option value="0" selected>智能最高（推荐）</option>
+                        <option value="320">320 kbps</option>
+                        <option value="256">256 kbps</option>
+                        <option value="192">192 kbps</option>
+                        <option value="128">128 kbps</option>
+                      </select>
+                    </label>
+                    <label class="audio-option" for="audio-sample-rate">
+                      <span>采样率</span>
+                      <select id="audio-sample-rate" name="audio-sample-rate">
+                        <option value="0" selected>跟随音源（推荐）</option>
+                        <option value="44100">44.1 kHz</option>
+                        <option value="48000">48 kHz</option>
+                      </select>
+                    </label>
+                  </div>
+                  <p class="option-preview-note">智能模式会先读取最终音源规格；也可以手动选择较小的 MP3 文件。</p>
+                </div>
+              </div>
+            </div>
+
+            <div class="prepare-action-band">
+              <button class="prepare-button" type="submit" aria-label="生成 MP3" disabled>
+                <span class="button-progress-fill" aria-hidden="true">
+                  <span class="button-progress-indicator"></span>
+                </span>
+                <span class="button-idle" aria-hidden="true">
+                  <span class="button-copy">
+                    <small>开始严格匹配</small>
+                    <strong>生成 MP3</strong>
+                  </span>
+                </span>
+                <span class="button-progress-copy" aria-hidden="true">
+                  <span>生成进度</span>
+                  <strong id="button-progress-value">0%</strong>
+                </span>
+              </button>
+            </div>
+          </form>
+          </section>
+
+          <section id="status-panel" class="deck status-deck" data-status="idle" aria-labelledby="status-title">
+          <p id="status-announcement" class="visually-hidden" role="status" aria-live="polite" aria-atomic="true">待机。等待一条音乐单曲链接。</p>
+          <div class="status-topline">
+            <div>
+              <p class="eyebrow">STATUS</p>
+              <h2 id="status-title">处理状态</h2>
+            </div>
+            <div class="status-indicators">
+              <span id="job-state" class="state-badge"><i></i><span id="job-state-text">待机</span></span>
+              <span class="time-readout" aria-hidden="true"><small>已用时</small><b id="elapsed-time">00:00</b></span>
+            </div>
+          </div>
+
+          <div class="mini-disc" aria-hidden="true"><span></span></div>
+
+          <p id="message" class="status-message">等待一条音乐单曲链接。</p>
+          <p id="status-detail" class="status-detail">贴入链接后，三个处理阶段会依次点亮。</p>
+          <button id="edit-link-button" class="status-action hidden" type="button">回到输入框修改链接 ↖</button>
+          <button id="reconnect-button" class="status-action hidden" type="button">重新连接任务 ↻</button>
+
+          <div class="meter-caption">
+            <span id="progress-label">尚未开始</span>
+            <span>阶段进度</span>
+          </div>
+          <div
+            id="progressbar"
+            class="meter"
+            role="progressbar"
+            aria-label="MP3 处理进度"
+            aria-valuemin="0"
+            aria-valuemax="100"
+            aria-valuenow="0"
+          >
+            <span id="meter-fill"></span>
+            <i id="meter-head" aria-hidden="true"></i>
+          </div>
+
+          <ol id="stage-list" class="stage-list">
+            <li data-stage="metadata"><span>1</span><div><strong>识别歌曲</strong><small>读取原始链接信息</small></div></li>
+            <li data-stage="downloading"><span>2</span><div><strong>核对音源</strong><small>确认歌名、歌手与时长</small></div></li>
+            <li data-stage="done"><span>3</span><div><strong>生成文件</strong><small>写入封面并输出 MP3</small></div></li>
+          </ol>
+
+          <details id="history-details" class="history-details">
+            <summary>查看技术处理记录</summary>
+            <ul id="history"></ul>
+          </details>
+          </section>
+        </div>
+
+        <section id="result" class="result-panel hidden" aria-labelledby="result-title">
+        <div class="result-sleeve">
+          <span class="cover-fallback" aria-hidden="true">AUDIO<br />FILE</span>
+          <img id="cover" alt="" decoding="async" />
+          <span class="file-badge" aria-hidden="true">MP3</span>
+        </div>
+
+        <div class="result-main">
+          <p class="eyebrow">RESULT</p>
+          <h2 id="result-title" title=""></h2>
+          <p id="track-title" class="track-title"></p>
+          <dl class="audio-specs" aria-label="音频规格">
+            <div><dt>源音频</dt><dd id="source-audio-spec">未报告</dd></div>
+            <div><dt>输出 MP3</dt><dd id="output-audio-spec">未报告</dd></div>
+          </dl>
+        </div>
+
+        <div class="result-actions">
+          <a id="download-link" class="download-button">
+            <span>下载文件</span>
+            <strong>MP3 ↓</strong>
+          </a>
+          <button id="new-task-button" class="new-task-button" type="button">再处理一首 ↺</button>
+          <p class="result-expiry">本地文件最多保留 24 小时，请及时下载。</p>
+        </div>
+        </section>
+
+        <footer>
+          <span>© 2026 DLDL</span>
+          <p>本工具与相关音乐平台无隶属关系。商标及内容版权归各自权利人所有；请仅处理你拥有版权或已获授权的内容，并确保用途合法。</p>
+        </footer>
+      </article>
+    </main>
+    <script src="/app.js?v=shared-ui-sync-25"></script>
+  </body>
+</html>

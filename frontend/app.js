@@ -1,0 +1,903 @@
+const form = document.querySelector("#prepare-form");
+const accessGate = document.querySelector("#access-gate");
+const accessForm = document.querySelector("#access-form");
+const inviteCodeInput = document.querySelector("#invite-code");
+const accessFeedback = document.querySelector("#access-feedback");
+const appCard = document.querySelector(".app-card");
+const inputDeck = document.querySelector(".input-deck");
+const dropOverlay = document.querySelector(".drop-overlay");
+const submitButton = form.querySelector(".prepare-button");
+const buttonProgressValue = document.querySelector("#button-progress-value");
+const pasteButton = document.querySelector("#paste-button");
+const urlInput = document.querySelector("#track-url");
+const urlFeedback = document.querySelector("#url-feedback");
+const searchInput = document.querySelector("#search-query");
+const audioBitrateSelect = document.querySelector("#audio-bitrate");
+const audioSampleRateSelect = document.querySelector("#audio-sample-rate");
+const advancedOptions = document.querySelector(".advanced-options");
+const advancedToggle = document.querySelector("#advanced-toggle");
+const advancedBody = document.querySelector("#advanced-body");
+const statusPanel = document.querySelector("#status-panel");
+const statusAnnouncement = document.querySelector("#status-announcement");
+const stateText = document.querySelector("#job-state-text");
+const message = document.querySelector("#message");
+const statusDetail = document.querySelector("#status-detail");
+const editLinkButton = document.querySelector("#edit-link-button");
+const reconnectButton = document.querySelector("#reconnect-button");
+const elapsedTime = document.querySelector("#elapsed-time");
+const progressLabel = document.querySelector("#progress-label");
+const historyList = document.querySelector("#history");
+const historyDetails = document.querySelector("#history-details");
+const progressbar = document.querySelector("#progressbar");
+const meterFill = document.querySelector("#meter-fill");
+const meterHead = document.querySelector("#meter-head");
+const stages = [...document.querySelectorAll("#stage-list li")];
+const resultPanel = document.querySelector("#result");
+const cover = document.querySelector("#cover");
+const resultTitle = document.querySelector("#result-title");
+const trackTitle = document.querySelector("#track-title");
+const sourceAudioSpec = document.querySelector("#source-audio-spec");
+const outputAudioSpec = document.querySelector("#output-audio-spec");
+const downloadLink = document.querySelector("#download-link");
+const newTaskButton = document.querySelector("#new-task-button");
+const themeButtons = [...document.querySelectorAll("[data-theme-value]")];
+const activeJobStorageKey = "sptomp3.activeJob";
+const themeStorageKey = "dldl.theme";
+const inviteStorageKey = "dldl.inviteCode";
+const systemThemeQuery = window.matchMedia("(prefers-color-scheme: dark)");
+const noiseCanvas = document.querySelector("#ambient-noise");
+const noiseContext = noiseCanvas.getContext("2d", { alpha: true });
+const reducedMotionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
+const lowPowerNoise = (navigator.hardwareConcurrency || 4) <= 2;
+let noiseFrame = null;
+let noiseLastDraw = 0;
+let noiseSeed = Date.now() >>> 0;
+let noiseCells = [];
+let themeReleaseFrame = null;
+
+function noiseRandom() {
+  noiseSeed ^= noiseSeed << 13;
+  noiseSeed ^= noiseSeed >>> 17;
+  noiseSeed ^= noiseSeed << 5;
+  return (noiseSeed >>> 0) / 4294967296;
+}
+
+function resizeNoiseCanvas() {
+  const pixelRatio = Math.min(window.devicePixelRatio || 1, 1.5);
+  const width = window.innerWidth;
+  const height = window.innerHeight;
+  noiseCanvas.width = Math.round(width * pixelRatio);
+  noiseCanvas.height = Math.round(height * pixelRatio);
+  noiseCanvas.style.width = `${width}px`;
+  noiseCanvas.style.height = `${height}px`;
+  noiseContext.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
+  buildNoiseGrid(width, height);
+  drawNoiseFrame();
+}
+
+function buildNoiseGrid(width, height) {
+  const spacing = lowPowerNoise ? 14 : 10;
+  noiseCells = [];
+  for (let y = spacing / 2; y < height; y += spacing) {
+    for (let x = spacing / 2; x < width; x += spacing) {
+      noiseCells.push({
+        x,
+        y,
+        intensity: noiseRandom(),
+        accent: noiseRandom() < 0.018,
+      });
+    }
+  }
+}
+
+function drawNoiseFrame() {
+  const width = window.innerWidth;
+  const height = window.innerHeight;
+  const styles = getComputedStyle(document.documentElement);
+  const dotColor = styles.getPropertyValue("--noise-dot").trim();
+  const accentColor = styles.getPropertyValue("--noise-accent").trim();
+  const baseOpacity = Number(styles.getPropertyValue("--noise-opacity")) || 0.1;
+  noiseContext.clearRect(0, 0, width, height);
+  noiseCells.forEach((cell) => {
+    if (cell.intensity < 0.36) {
+      return;
+    }
+    const size = cell.accent ? 1.8 + cell.intensity : 0.65 + cell.intensity * 1.35;
+    noiseContext.globalAlpha = baseOpacity * (cell.accent ? 1.5 : 0.45 + cell.intensity * 0.7);
+    noiseContext.fillStyle = cell.accent ? accentColor : dotColor;
+    noiseContext.fillRect(
+      Math.round(cell.x - size / 2),
+      Math.round(cell.y - size / 2),
+      size,
+      size,
+    );
+  });
+  noiseContext.globalAlpha = 1;
+  noiseCanvas.dataset.cells = String(noiseCells.length);
+  noiseCanvas.dataset.revision = String((Number(noiseCanvas.dataset.revision) || 0) + 1);
+}
+
+function randomizeNoiseGrid() {
+  noiseCells.forEach((cell) => {
+    if (noiseRandom() < 0.095) {
+      cell.intensity = noiseRandom();
+      cell.accent = noiseRandom() < 0.018;
+    }
+  });
+}
+
+function animateNoise(timestamp) {
+  if (document.hidden) {
+    noiseFrame = window.requestAnimationFrame(animateNoise);
+    return;
+  }
+  if (timestamp - noiseLastDraw >= 150) {
+    noiseSeed = (noiseSeed + 0x9e3779b9) >>> 0;
+    randomizeNoiseGrid();
+    drawNoiseFrame();
+    noiseLastDraw = timestamp;
+  }
+  noiseFrame = window.requestAnimationFrame(animateNoise);
+}
+
+function startNoise() {
+  resizeNoiseCanvas();
+  if (!reducedMotionQuery.matches && !lowPowerNoise && noiseFrame === null) {
+    noiseFrame = window.requestAnimationFrame(animateNoise);
+  }
+}
+
+window.addEventListener("resize", resizeNoiseCanvas, { passive: true });
+new MutationObserver(drawNoiseFrame).observe(document.documentElement, {
+  attributes: true,
+  attributeFilter: ["data-theme"],
+});
+reducedMotionQuery.addEventListener("change", () => {
+  if (reducedMotionQuery.matches && noiseFrame !== null) {
+    window.cancelAnimationFrame(noiseFrame);
+    noiseFrame = null;
+    drawNoiseFrame();
+  } else {
+    startNoise();
+  }
+});
+
+startNoise();
+
+function readSavedTheme() {
+  try {
+    const savedTheme = localStorage.getItem(themeStorageKey);
+    return ["light", "dark"].includes(savedTheme) ? savedTheme : "system";
+  } catch (_) {
+    return "system";
+  }
+}
+
+function syncThemeColor(mode) {
+  const resolvedTheme = mode === "system" ? (systemThemeQuery.matches ? "dark" : "light") : mode;
+  document.querySelector('meta[name="theme-color"]').content = resolvedTheme === "dark" ? "#1b1a17" : "#e9e4d8";
+}
+
+function beginAtomicThemeSwap() {
+  document.documentElement.classList.add("is-theme-switching");
+  if (themeReleaseFrame !== null) {
+    window.cancelAnimationFrame(themeReleaseFrame);
+  }
+  themeReleaseFrame = window.requestAnimationFrame(() => {
+    themeReleaseFrame = window.requestAnimationFrame(() => {
+      document.documentElement.classList.remove("is-theme-switching");
+      themeReleaseFrame = null;
+    });
+  });
+}
+
+function applyTheme(mode, persist = true) {
+  beginAtomicThemeSwap();
+  if (mode === "system") {
+    delete document.documentElement.dataset.theme;
+  } else {
+    document.documentElement.dataset.theme = mode;
+  }
+  themeButtons.forEach((button) => {
+    button.setAttribute("aria-pressed", String(button.dataset.themeValue === mode));
+  });
+  syncThemeColor(mode);
+  drawNoiseFrame();
+  if (!persist) {
+    return;
+  }
+  try {
+    if (mode === "system") {
+      localStorage.removeItem(themeStorageKey);
+    } else {
+      localStorage.setItem(themeStorageKey, mode);
+    }
+  } catch (_) {}
+}
+
+themeButtons.forEach((button) => {
+  button.addEventListener("click", () => applyTheme(button.dataset.themeValue));
+});
+
+systemThemeQuery.addEventListener("change", () => {
+  if (readSavedTheme() === "system") {
+    syncThemeColor("system");
+    drawNoiseFrame();
+  }
+});
+
+applyTheme(readSavedTheme(), false);
+
+cover.addEventListener("error", () => {
+  cover.hidden = true;
+  cover.removeAttribute("src");
+  cover.alt = "";
+});
+
+const meterByStatus = {
+  idle: 0,
+  queued: 0,
+  metadata: 34,
+  downloading: 74,
+  done: 100,
+};
+
+const labelByStatus = {
+  idle: "待机",
+  queued: "排队中",
+  metadata: "识别中",
+  downloading: "处理中",
+  done: "已完成",
+  error: "需要处理",
+  reconnecting: "重新连接",
+};
+
+const detailByStatus = {
+  idle: "贴入链接后，三个处理阶段会依次点亮。",
+  queued: "如果已有任务正在运行，这里会短暂等待可用位置。",
+  metadata: "正在确认歌曲身份；可靠信息不足时会停止，不会靠猜测下载。",
+  downloading: "音源核对和转码通常最耗时，请保持这个页面打开。",
+  done: "文件已保存在本地临时目录，请及时下载。",
+  error: "修改或更换链接后可以直接重新生成，之前的失败任务不会影响下一次。",
+  reconnecting: "本地任务可能仍在后台运行，请不要重复提交。",
+};
+
+const progressLabelByStatus = {
+  idle: "尚未开始",
+  queued: "准备任务",
+  metadata: "阶段 1 / 3",
+  downloading: "阶段 2 / 3",
+  done: "阶段 3 / 3",
+  error: "已在当前阶段停止",
+  reconnecting: "正在恢复任务状态",
+};
+
+const stageIndexByStatus = {
+  queued: 0,
+  metadata: 0,
+  downloading: 1,
+  done: 3,
+};
+
+let isRunning = false;
+let elapsedTimer = null;
+let startedAt = 0;
+let dragDepth = 0;
+let currentJobId = null;
+let currentJobToken = null;
+let pollFailureCount = 0;
+
+function storedInviteCode() {
+  try {
+    return window.sessionStorage.getItem(inviteStorageKey) || "";
+  } catch {
+    return "";
+  }
+}
+
+function apiFetch(url, options = {}) {
+  const headers = new Headers(options.headers || {});
+  const inviteCode = storedInviteCode();
+  if (inviteCode) {
+    headers.set("X-DLDL-Invite", inviteCode);
+  }
+  return fetch(url, { ...options, headers });
+}
+
+async function initializeAccess() {
+  try {
+    const response = await fetch("/api/config");
+    const config = await response.json();
+    if (config.mode !== "shared") {
+      updateUrlState();
+      restoreActiveJob();
+      return;
+    }
+    if (!config.invite_configured) {
+      accessFeedback.textContent = "分享服务没有配置邀请口令，请联系分享者。";
+    }
+    const savedCode = storedInviteCode();
+    if (savedCode && config.invite_configured && await verifyInviteCode(savedCode)) {
+      unlockSharedApp();
+      return;
+    }
+    appCard.inert = true;
+    accessGate.hidden = false;
+    inviteCodeInput.focus();
+  } catch {
+    accessGate.hidden = false;
+    accessFeedback.textContent = "暂时无法连接分享服务，请稍后刷新页面。";
+  }
+}
+
+async function verifyInviteCode(code) {
+  const response = await fetch("/api/access", {method: "POST", headers: {"X-DLDL-Invite": code}});
+  const data = await response.json();
+  return Boolean(data.ok);
+}
+
+function unlockSharedApp() {
+  accessGate.hidden = true;
+  appCard.inert = false;
+  updateUrlState();
+  restoreActiveJob();
+}
+
+accessForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const code = inviteCodeInput.value.trim();
+  accessFeedback.textContent = "正在验证…";
+  try {
+    if (!await verifyInviteCode(code)) {
+      accessFeedback.textContent = "邀请口令不正确。";
+      inviteCodeInput.select();
+      return;
+    }
+    window.sessionStorage.setItem(inviteStorageKey, code);
+    accessFeedback.textContent = "";
+    unlockSharedApp();
+  } catch {
+    accessFeedback.textContent = "验证失败，请检查网络后重试。";
+  }
+});
+
+urlInput.addEventListener("input", updateUrlState);
+
+pasteButton.addEventListener("click", async () => {
+  if (isRunning) {
+    return;
+  }
+  try {
+    const clipboardText = await navigator.clipboard.readText();
+    const pastedUrl = extractFirstUrl(clipboardText);
+    if (!pastedUrl) {
+      throw new Error("剪贴板里没有可识别的网页链接");
+    }
+    setUrlValue(pastedUrl);
+    pasteButton.textContent = "已粘贴";
+    setTimeout(() => {
+      pasteButton.textContent = "粘贴";
+    }, 1400);
+  } catch (error) {
+    setUrlFeedback("无法读取剪贴板，请手动粘贴链接", "error");
+    urlInput.focus();
+  }
+});
+
+advancedToggle.addEventListener("click", () => {
+  const shouldOpen = advancedToggle.getAttribute("aria-expanded") !== "true";
+  advancedToggle.setAttribute("aria-expanded", String(shouldOpen));
+  advancedToggle.setAttribute("aria-label", shouldOpen ? "收起高级选项" : "展开高级选项");
+  advancedBody.setAttribute("aria-hidden", String(!shouldOpen));
+  advancedOptions.classList.toggle("is-open", shouldOpen);
+});
+
+inputDeck.addEventListener("dragenter", (event) => {
+  event.preventDefault();
+  if (isRunning) {
+    return;
+  }
+  dragDepth += 1;
+  inputDeck.dataset.drop = "true";
+  dropOverlay.hidden = false;
+});
+
+inputDeck.addEventListener("dragover", (event) => {
+  event.preventDefault();
+});
+
+inputDeck.addEventListener("dragleave", () => {
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) {
+    inputDeck.dataset.drop = "false";
+    dropOverlay.hidden = true;
+  }
+});
+
+inputDeck.addEventListener("drop", (event) => {
+  event.preventDefault();
+  dragDepth = 0;
+  inputDeck.dataset.drop = "false";
+  dropOverlay.hidden = true;
+  if (isRunning) {
+    return;
+  }
+  const droppedText = event.dataTransfer.getData("text/uri-list") || event.dataTransfer.getData("text/plain");
+  const droppedUrl = extractFirstUrl(droppedText);
+  if (!droppedUrl) {
+    setUrlFeedback("拖入的内容里没有网页链接", "error");
+    window.setTimeout(updateUrlState, 1600);
+    return;
+  }
+  setUrlValue(droppedUrl);
+});
+
+editLinkButton.addEventListener("click", () => {
+  inputDeck.scrollIntoView({ behavior: preferredScrollBehavior(), block: "center" });
+  urlInput.focus({ preventScroll: true });
+  urlInput.setSelectionRange(0, urlInput.value.length);
+});
+
+reconnectButton.addEventListener("click", () => {
+  if (!currentJobId) {
+    return;
+  }
+  pollFailureCount = 0;
+  reconnectButton.classList.add("hidden");
+  setUi("重新连接", "正在重新读取本地任务状态。", "reconnecting");
+  pollJob(currentJobId);
+});
+
+newTaskButton.addEventListener("click", resetForNewTask);
+
+form.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (isRunning) {
+    return;
+  }
+
+  const assessment = assessUrl(urlInput.value);
+  if (!assessment.valid) {
+    updateUrlState();
+    urlInput.focus();
+    return;
+  }
+
+  resultPanel.classList.add("hidden");
+  appCard.classList.remove("has-result");
+  historyList.replaceChildren();
+  historyDetails.open = false;
+  setUi("排队中", "任务正在进入本地处理队列。", "queued");
+  setSubmitting(true);
+  startElapsedTimer();
+
+  const payload = {
+    track_url: urlInput.value.trim(),
+    search_query: searchInput.value.trim() || null,
+    audio_bitrate_kbps: Number(audioBitrateSelect.value),
+    audio_sample_rate_hz: Number(audioSampleRateSelect.value),
+  };
+
+  try {
+    const response = await apiFetch("/api/prepare", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await response.json();
+    if (!data.ok) {
+      throw new Error(data.error);
+    }
+    saveActiveJob({
+      jobId: data.job_id,
+      jobToken: data.job_token,
+      trackUrl: payload.track_url,
+      searchQuery: payload.search_query,
+      startedAt,
+    });
+    currentJobId = data.job_id;
+    currentJobToken = data.job_token || null;
+    pollFailureCount = 0;
+    pollJob(data.job_id, currentJobToken);
+  } catch (error) {
+    handleTaskError(error);
+  }
+});
+
+async function pollJob(jobId, jobToken = currentJobToken) {
+  try {
+    const tokenQuery = jobToken ? `?token=${encodeURIComponent(jobToken)}` : "";
+    const response = await apiFetch(`/api/jobs/${jobId}${tokenQuery}`);
+    const data = await response.json();
+    if (!data.ok) {
+      throw new Error(data.error);
+    }
+
+    const job = data.job;
+    pollFailureCount = 0;
+    reconnectButton.classList.add("hidden");
+    const visibleMessage = job.status === "error" ? friendlyErrorMessage(job.message) : job.message;
+    setUi(labelByStatus[job.status] || job.status, visibleMessage, job.status);
+    renderHistory(job.history);
+
+    if (job.status === "done") {
+      currentJobId = null;
+      currentJobToken = null;
+      clearActiveJob();
+      stopElapsedTimer();
+      window.setTimeout(() => {
+        renderResult(job.result);
+        setSubmitting(false);
+      }, prefersReducedMotion() ? 0 : 700);
+      return;
+    }
+
+    if (job.status === "error") {
+      currentJobId = null;
+      currentJobToken = null;
+      clearActiveJob();
+      stopElapsedTimer();
+      historyDetails.open = false;
+      setSubmitting(false, true);
+      return;
+    }
+
+    setTimeout(() => pollJob(jobId, jobToken), 1500);
+  } catch (error) {
+    pollFailureCount += 1;
+    if (pollFailureCount <= 3) {
+      setUi(
+        "重新连接",
+        `页面暂时无法读取任务状态，正在进行第 ${pollFailureCount} / 3 次重试。`,
+        "reconnecting",
+      );
+      window.setTimeout(() => pollJob(jobId, jobToken), pollFailureCount * 1500);
+      return;
+    }
+    setUi("连接中断", "页面仍然无法读取本地任务状态，任务可能还在后台运行。", "reconnecting");
+    statusDetail.textContent = "点击重新连接或刷新页面继续读取；请不要重复提交同一个链接。";
+    reconnectButton.classList.remove("hidden");
+  }
+}
+
+function handleTaskError(error) {
+  appCard.classList.remove("has-result");
+  clearActiveJob();
+  stopElapsedTimer();
+  setUi("需要处理", friendlyErrorMessage(error.message), "error");
+  setSubmitting(false, true);
+}
+
+function friendlyErrorMessage(rawMessage = "") {
+  const raw = String(rawMessage || "").trim();
+  if (!raw) {
+    return "任务没有完成，请检查链接后重试。";
+  }
+  if (raw.includes("没有找到能严格确认") || raw.includes("没有候选通过严格匹配")) {
+    return "没有找到能可靠确认的同一首歌。为避免下载错歌，本次已停止；可以在高级选项里补充歌名和歌手后重试。";
+  }
+  if (raw.includes("ffmpeg") || raw.includes("FFmpeg")) {
+    return "本机缺少 FFmpeg（音频转换工具），安装后才能生成 MP3。";
+  }
+  if (raw.includes("匿名访问令牌")) {
+    return "暂时无法读取 Spotify 的公开歌曲信息，请稍后重试，或换一个平台的单曲链接。";
+  }
+  if (raw.includes("搜索失败") || raw.includes("下载失败") || raw.includes("转换失败")) {
+    return "处理时遇到网络或音频转换问题。请检查网络后重试，详细原因保留在处理记录中。";
+  }
+  if (raw.includes("\n") || raw.length > 180) {
+    return "任务没有完成。详细原因已保留在处理记录中，可以更换链接或补充歌名和歌手后重试。";
+  }
+  return raw;
+}
+
+function setSubmitting(running, retry = false) {
+  isRunning = running;
+  form.setAttribute("aria-busy", String(running));
+  urlInput.readOnly = running;
+  searchInput.readOnly = running;
+  audioBitrateSelect.disabled = running;
+  audioSampleRateSelect.disabled = running;
+  pasteButton.disabled = running;
+  editLinkButton.classList.toggle("hidden", !retry);
+  submitButton.classList.toggle("is-running", running);
+
+  submitButton.querySelector(".button-copy small").textContent = retry
+    ? "检查或更换链接"
+    : "开始严格匹配";
+  submitButton.querySelector(".button-copy strong").textContent = retry
+    ? "重新生成"
+    : "生成 MP3";
+
+  if (running) {
+    setButtonProgress(Number(submitButton.dataset.progress) || 0);
+  } else {
+    submitButton.setAttribute("aria-label", retry ? "重新生成 MP3" : "生成 MP3");
+    setButtonProgress(0, false);
+  }
+
+  syncSubmitAvailability();
+}
+
+function setUi(label, text, status) {
+  const previousProgress = Number(progressbar.getAttribute("aria-valuenow")) || 0;
+  const preserveProgress = status === "error" || status === "reconnecting";
+  const progress = preserveProgress ? previousProgress : (meterByStatus[status] ?? 0);
+
+  statusPanel.dataset.status = status;
+  stateText.textContent = label;
+  message.textContent = text;
+  statusAnnouncement.textContent = `${label}。${text}`;
+  statusDetail.textContent = detailByStatus[status] || "";
+  progressLabel.textContent = progressLabelByStatus[status] || "处理中";
+  progressbar.setAttribute("aria-valuenow", String(progress));
+  progressbar.setAttribute("aria-valuetext", `${progressLabel.textContent}，${progress}%`);
+  meterFill.style.width = `${progress}%`;
+  meterHead.style.left = `${progress}%`;
+  setButtonProgress(progress);
+  editLinkButton.classList.toggle("hidden", status !== "error");
+  if (status !== "reconnecting") {
+    reconnectButton.classList.add("hidden");
+  }
+  updateStages(status);
+}
+
+function setButtonProgress(progress, announce = true) {
+  const safeProgress = Math.max(0, Math.min(100, Math.round(Number(progress) || 0)));
+  submitButton.dataset.progress = String(safeProgress);
+  submitButton.style.setProperty("--button-progress", `${safeProgress}%`);
+  buttonProgressValue.textContent = `${safeProgress}%`;
+  if (announce && isRunning) {
+    submitButton.setAttribute("aria-label", `生成进度 ${safeProgress}%`);
+  }
+}
+
+function updateStages(status) {
+  const previousActiveIndex = stages.findIndex((stage) => stage.classList.contains("is-active"));
+  const currentIndex = status === "error" || status === "reconnecting"
+    ? Math.max(previousActiveIndex, 0)
+    : (stageIndexByStatus[status] ?? -1);
+
+  stages.forEach((stage, index) => {
+    stage.classList.toggle("is-complete", status === "done" || currentIndex > index);
+    stage.classList.toggle("is-active", status !== "done" && index === currentIndex);
+  });
+}
+
+function updateUrlState() {
+  const assessment = assessUrl(urlInput.value);
+  setUrlFeedback(assessment.label, assessment.tone);
+  urlInput.setCustomValidity(assessment.valid || !urlInput.value.trim() ? "" : assessment.label);
+  syncSubmitAvailability(assessment);
+}
+
+function syncSubmitAvailability(assessment = assessUrl(urlInput.value)) {
+  submitButton.disabled = isRunning || !assessment.valid;
+  submitButton.setAttribute("aria-disabled", String(submitButton.disabled));
+}
+
+function assessUrl(rawValue) {
+  const value = rawValue.trim();
+  if (!value) {
+    return { valid: false, tone: "neutral", label: "等待链接" };
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return { valid: false, tone: "error", label: "链接还不完整" };
+  }
+
+  if (!['http:', 'https:'].includes(parsed.protocol)) {
+    return { valid: false, tone: "error", label: "请使用 http 或 https 链接" };
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  const pathAndHash = `${parsed.pathname}${parsed.hash}`.toLowerCase();
+  const knownPlatform = getKnownPlatform(host);
+  const trackChecks = {
+    Spotify: parsed.pathname.includes("/track/"),
+    网易云音乐: pathAndHash.includes("/song") && (parsed.search.includes("id=") || parsed.hash.includes("id=")),
+    "YouTube Music": parsed.pathname === "/watch" && parsed.searchParams.has("v"),
+    Deezer: parsed.pathname.includes("/track/"),
+  };
+
+  if (knownPlatform && !trackChecks[knownPlatform]) {
+    return { valid: false, tone: "error", label: `${knownPlatform}：请换成单曲页面` };
+  }
+
+  if (knownPlatform) {
+    return { valid: true, tone: "success", label: `已识别：${knownPlatform} 单曲` };
+  }
+
+  return { valid: true, tone: "working", label: "将尝试跨平台识别" };
+}
+
+function getKnownPlatform(host) {
+  if (host === "open.spotify.com") {
+    return "Spotify";
+  }
+  if (host === "music.163.com" || host.endsWith(".music.163.com")) {
+    return "网易云音乐";
+  }
+  if (host === "music.youtube.com") {
+    return "YouTube Music";
+  }
+  if (host === "deezer.com" || host.endsWith(".deezer.com")) {
+    return "Deezer";
+  }
+  return "";
+}
+
+function setUrlValue(value) {
+  urlInput.value = value.trim();
+  updateUrlState();
+  urlInput.focus();
+}
+
+function setUrlFeedback(text, tone = "neutral") {
+  if (urlFeedback.textContent !== text) {
+    urlFeedback.textContent = text;
+  }
+  urlFeedback.dataset.tone = tone;
+}
+
+function extractFirstUrl(text = "") {
+  const match = text.trim().match(/https?:\/\/[^\s<>"']+/i);
+  return match ? match[0].replace(/[),.;，。；）]+$/, "") : "";
+}
+
+function startElapsedTimer(startTime = Date.now()) {
+  stopElapsedTimer();
+  startedAt = Number(startTime) || Date.now();
+  updateElapsedTime();
+  elapsedTimer = window.setInterval(updateElapsedTime, 1000);
+}
+
+function stopElapsedTimer() {
+  if (elapsedTimer !== null) {
+    window.clearInterval(elapsedTimer);
+    elapsedTimer = null;
+  }
+}
+
+function updateElapsedTime() {
+  if (!startedAt) {
+    elapsedTime.textContent = "00:00";
+    return;
+  }
+  const totalSeconds = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+  const minutes = Math.floor(totalSeconds / 60).toString().padStart(2, "0");
+  const seconds = (totalSeconds % 60).toString().padStart(2, "0");
+  elapsedTime.textContent = `${minutes}:${seconds}`;
+}
+
+function resetForNewTask() {
+  clearActiveJob();
+  currentJobId = null;
+  pollFailureCount = 0;
+  stopElapsedTimer();
+  startedAt = 0;
+  elapsedTime.textContent = "00:00";
+  form.reset();
+  resultPanel.classList.add("hidden");
+  appCard.classList.remove("has-result");
+  historyList.replaceChildren();
+  historyDetails.open = false;
+  setSubmitting(false);
+  setUi(labelByStatus.idle, "等待一条音乐单曲链接。", "idle");
+  updateUrlState();
+  inputDeck.scrollIntoView({ behavior: preferredScrollBehavior(), block: "center" });
+  urlInput.focus({ preventScroll: true });
+}
+
+function saveActiveJob(job) {
+  try {
+    window.sessionStorage.setItem(activeJobStorageKey, JSON.stringify(job));
+  } catch {
+    // Some private browser modes disable storage; the live task still works.
+  }
+}
+
+function loadActiveJob() {
+  try {
+    const value = window.sessionStorage.getItem(activeJobStorageKey);
+    return value ? JSON.parse(value) : null;
+  } catch {
+    return null;
+  }
+}
+
+function clearActiveJob() {
+  try {
+    window.sessionStorage.removeItem(activeJobStorageKey);
+  } catch {
+    // Storage is optional and must not block the main flow.
+  }
+}
+
+function restoreActiveJob() {
+  const activeJob = loadActiveJob();
+  if (!activeJob?.jobId || !activeJob.trackUrl) {
+    return false;
+  }
+
+  urlInput.value = activeJob.trackUrl;
+  searchInput.value = activeJob.searchQuery || "";
+  updateUrlState();
+  setUi("恢复中", "正在接回刷新前的处理任务。", "queued");
+  statusDetail.textContent = "任务仍在本机后台运行，页面会继续读取它的最新状态。";
+  setSubmitting(true);
+  startElapsedTimer(activeJob.startedAt);
+  currentJobId = activeJob.jobId;
+  currentJobToken = activeJob.jobToken || null;
+  pollFailureCount = 0;
+  pollJob(activeJob.jobId, currentJobToken);
+  return true;
+}
+
+function renderHistory(items = []) {
+  const uniqueItems = items.filter((item, index) => item && item !== items[index - 1]);
+  historyList.replaceChildren(
+    ...uniqueItems.map((item) => {
+      const li = document.createElement("li");
+      li.textContent = item;
+      return li;
+    }),
+  );
+}
+
+function renderResult(result) {
+  resultTitle.textContent = result.title;
+  resultTitle.title = result.title;
+  trackTitle.textContent = result.artist || "未知歌手";
+  sourceAudioSpec.textContent = formatSourceAudioSpec(result);
+  outputAudioSpec.textContent = formatOutputAudioSpec(result);
+  downloadLink.href = result.download_url;
+  downloadLink.download = result.file_name;
+
+  if (result.thumbnail_url) {
+    cover.src = result.thumbnail_url;
+    cover.alt = `${result.title} 的专辑封面`;
+    cover.hidden = false;
+  } else {
+    cover.removeAttribute("src");
+    cover.alt = "";
+    cover.hidden = true;
+  }
+
+  resultPanel.classList.remove("hidden");
+  appCard.classList.add("has-result");
+}
+
+function formatSourceAudioSpec(result) {
+  const parts = [];
+  const format = String(result.source_audio_format || "").split(",")[0].toUpperCase();
+  const codec = String(result.source_audio_codec || "").toUpperCase();
+  if (format) parts.push(format);
+  if (codec && codec !== format) parts.push(codec);
+  if (result.source_audio_bitrate_kbps) parts.push(`约 ${result.source_audio_bitrate_kbps} kbps`);
+  if (result.source_audio_sample_rate_hz) parts.push(formatSampleRate(result.source_audio_sample_rate_hz));
+  return parts.length ? parts.join(" · ") : "来源未提供完整规格";
+}
+
+function formatOutputAudioSpec(result) {
+  const mode = result.audio_output_mode === "smart" ? "智能选择" : "手动设置";
+  return `${result.audio_bitrate_kbps} kbps · ${formatSampleRate(result.audio_sample_rate_hz)} · ${mode}`;
+}
+
+function formatSampleRate(value) {
+  const khz = Number(value) / 1000;
+  return `${Number.isInteger(khz) ? khz : khz.toFixed(1)} kHz`;
+}
+
+function preferredScrollBehavior() {
+  return prefersReducedMotion() ? "auto" : "smooth";
+}
+
+function prefersReducedMotion() {
+  return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
+
+initializeAccess();

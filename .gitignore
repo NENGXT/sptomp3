@@ -1,0 +1,27 @@
+.venv/
+__pycache__/
+*.pyc
+downloads/
+reports/
+data/
+.DS_Store
+
+# Local secrets and environment settings
+.env
+.env.*
+!.env.example
+
+# Local databases
+*.sqlite
+*.sqlite3
+*.db
+
+# Test and code-quality caches
+.coverage
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Editor-specific settings
+.idea/
+.vscode/
