@@ -14,7 +14,7 @@
         }
       } catch (_) {}
     </script>
-    <link rel="stylesheet" href="/styles.css?v=shared-ui-sync-25" />
+    <link rel="stylesheet" href="/styles.css?v=protected-download-27" />
   </head>
   <body>
     <canvas id="ambient-noise" aria-hidden="true"></canvas>
@@ -72,6 +72,7 @@
                 type="url"
                 inputmode="url"
                 autocomplete="url"
+                maxlength="2048"
                 placeholder="https://open.spotify.com/track/..."
                 aria-describedby="url-hint url-feedback"
                 required
@@ -91,8 +92,8 @@
               <div id="advanced-body" class="advanced-body" aria-hidden="true">
                 <div class="advanced-body-inner">
                   <label class="field-label" for="search-query">手动补充歌名和歌手</label>
-                  <input id="search-query" name="search-query" type="text" placeholder="例如：Plastic Love 竹内まりや" />
-                  <p class="field-hint">只有自动匹配失败时才使用，它会帮助系统重新搜索候选歌曲。</p>
+                  <input id="search-query" name="search-query" type="text" maxlength="300" aria-describedby="search-query-hint" placeholder="例如：Plastic Love 竹内まりや" />
+                  <p id="search-query-hint" class="field-hint">只有自动匹配失败时才使用，它会帮助系统重新搜索候选歌曲。</p>
                   <div class="audio-option-grid" aria-label="音频输出选项">
                     <label class="audio-option" for="audio-bitrate">
                       <span>音质</span>
@@ -221,6 +222,6 @@
         </footer>
       </article>
     </main>
-    <script src="/app.js?v=shared-ui-sync-25"></script>
+    <script src="/app.js?v=protected-download-27"></script>
   </body>
 </html>

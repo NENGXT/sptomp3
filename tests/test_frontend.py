@@ -111,6 +111,13 @@ class FrontendContractTests(unittest.TestCase):
         self.assertIn("FFmpeg（音频转换工具）", self.javascript)
         self.assertIn("详细原因保留在处理记录中", self.javascript)
 
+    def test_frontend_matches_backend_input_limits_and_validation_errors(self) -> None:
+        self.assertIn('maxlength="2048"', self.html)
+        self.assertIn('maxlength="300"', self.html)
+        self.assertIn("apiErrorMessage(data, response.status)", self.javascript)
+        self.assertIn("音乐链接过长，请检查是否粘贴了多余内容", self.javascript)
+        self.assertIn("补充的歌名和歌手信息过长", self.javascript)
+
     def test_brand_icon_and_cover_fallback_exist(self) -> None:
         self.assertIn('href="/favicon.svg"', self.html)
         self.assertTrue((ROOT / "frontend" / "favicon.svg").exists())
@@ -220,7 +227,19 @@ class FrontendContractTests(unittest.TestCase):
         self.assertIn('fetch("/api/config")', self.javascript)
         self.assertIn('headers.set("X-DLDL-Invite"', self.javascript)
         self.assertIn("jobToken: data.job_token", self.javascript)
-        self.assertIn("encodeURIComponent(jobToken)", self.javascript)
+        self.assertNotIn("encodeURIComponent(jobToken)", self.javascript)
+        self.assertIn('headers["X-DLDL-Job-Token"] = jobToken', self.javascript)
+        self.assertIn('apiFetch(`/api/jobs/${jobId}`, { headers })', self.javascript)
+
+    def test_shared_download_uses_protected_post_while_personal_keeps_link(self) -> None:
+        self.assertIn('completedDownload?.method !== "POST"', self.javascript)
+        self.assertIn('method: "POST"', self.javascript)
+        self.assertIn("job_id: completedDownload.jobId", self.javascript)
+        self.assertIn("job_token: completedDownload.jobToken", self.javascript)
+        self.assertIn("const blob = await response.blob()", self.javascript)
+        self.assertIn("URL.createObjectURL(blob)", self.javascript)
+        self.assertIn("downloadLink.href = result.download_url", self.javascript)
+        self.assertIn('result.download_method === "POST"', self.javascript)
 
     def test_download_hover_does_not_move_button(self) -> None:
         self.assertIn(".download-button:hover { background: var(--accent-strong); }", self.css)

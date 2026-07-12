@@ -836,6 +836,8 @@ summary::-webkit-details-marker { display: none; }
 .download-button strong { font: 700 13px/1 var(--mono); }
 .new-task-button { background: var(--field); color: var(--ink); font: 650 9px/1 var(--mono); }
 .result-expiry { grid-column: 1 / -1; margin: 2px 0 0; color: var(--soft); font-size: 10px; text-align: center; }
+.result-expiry[data-tone="error"] { color: var(--error); }
+.download-button[aria-busy="true"] { cursor: wait; opacity: .72; }
 
 footer {
   display: grid;
