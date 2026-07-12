@@ -13,6 +13,7 @@ from fastapi import Request
 SHARED_MODE = "shared"
 PER_MINUTE_LIMIT = 2
 PER_DAY_LIMIT = 20
+LIMITER_CLEANUP_INTERVAL_SECONDS = 10 * 60
 
 
 def app_mode() -> str:
@@ -40,9 +41,11 @@ def client_key(request: Request) -> str:
 class SubmissionLimiter:
     minute_events: dict[str, deque[float]] = field(default_factory=lambda: defaultdict(deque))
     day_events: dict[str, deque[float]] = field(default_factory=lambda: defaultdict(deque))
+    last_cleanup_at: float = 0.0
 
     def allow(self, key: str, now: float | None = None) -> tuple[bool, str | None]:
-        current = now or time.time()
+        current = time.time() if now is None else now
+        self._cleanup_stale_clients(current)
         minute = self.minute_events[key]
         day = self.day_events[key]
         self._discard_before(minute, current - 60)
@@ -59,6 +62,20 @@ class SubmissionLimiter:
     def _discard_before(events: deque[float], cutoff: float) -> None:
         while events and events[0] <= cutoff:
             events.popleft()
+
+    def _cleanup_stale_clients(self, current: float) -> None:
+        if current - self.last_cleanup_at < LIMITER_CLEANUP_INTERVAL_SECONDS:
+            return
+        self.last_cleanup_at = current
+        day_cutoff = current - 24 * 60 * 60
+        minute_cutoff = current - 60
+        for key in list(self.day_events):
+            self._discard_before(self.day_events[key], day_cutoff)
+            self._discard_before(self.minute_events[key], minute_cutoff)
+            if self.day_events[key]:
+                continue
+            self.day_events.pop(key, None)
+            self.minute_events.pop(key, None)
 
 
 SUBMISSION_LIMITER = SubmissionLimiter()

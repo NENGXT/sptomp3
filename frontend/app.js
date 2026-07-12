@@ -39,6 +39,7 @@ const trackTitle = document.querySelector("#track-title");
 const sourceAudioSpec = document.querySelector("#source-audio-spec");
 const outputAudioSpec = document.querySelector("#output-audio-spec");
 const downloadLink = document.querySelector("#download-link");
+const resultExpiry = document.querySelector(".result-expiry");
 const newTaskButton = document.querySelector("#new-task-button");
 const themeButtons = [...document.querySelectorAll("[data-theme-value]")];
 const activeJobStorageKey = "sptomp3.activeJob";
@@ -285,6 +286,7 @@ let startedAt = 0;
 let dragDepth = 0;
 let currentJobId = null;
 let currentJobToken = null;
+let completedDownload = null;
 let pollFailureCount = 0;
 
 function storedInviteCode() {
@@ -450,6 +452,46 @@ reconnectButton.addEventListener("click", () => {
 
 newTaskButton.addEventListener("click", resetForNewTask);
 
+downloadLink.addEventListener("click", async (event) => {
+  if (completedDownload?.method !== "POST") {
+    return;
+  }
+  event.preventDefault();
+  if (downloadLink.getAttribute("aria-busy") === "true") {
+    return;
+  }
+  downloadLink.setAttribute("aria-busy", "true");
+  resultExpiry.dataset.tone = "neutral";
+  resultExpiry.textContent = "正在准备受保护的下载文件…";
+  try {
+    const response = await apiFetch(completedDownload.url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        job_id: completedDownload.jobId,
+        job_token: completedDownload.jobToken,
+      }),
+    });
+    if (!response.ok) {
+      let data = null;
+      try {
+        data = await response.json();
+      } catch {
+        // Non-JSON server errors use the generic message below.
+      }
+      throw new Error(apiErrorMessage(data, response.status));
+    }
+    const blob = await response.blob();
+    saveBlob(blob, completedDownload.fileName);
+    resultExpiry.textContent = "下载已经开始，本地文件最多保留 24 小时。";
+  } catch (error) {
+    resultExpiry.dataset.tone = "error";
+    resultExpiry.textContent = friendlyErrorMessage(error.message);
+  } finally {
+    downloadLink.removeAttribute("aria-busy");
+  }
+});
+
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
   if (isRunning) {
@@ -485,8 +527,8 @@ form.addEventListener("submit", async (event) => {
       body: JSON.stringify(payload),
     });
     const data = await response.json();
-    if (!data.ok) {
-      throw new Error(data.error);
+    if (!response.ok || !data.ok) {
+      throw new Error(apiErrorMessage(data, response.status));
     }
     saveActiveJob({
       jobId: data.job_id,
@@ -506,11 +548,14 @@ form.addEventListener("submit", async (event) => {
 
 async function pollJob(jobId, jobToken = currentJobToken) {
   try {
-    const tokenQuery = jobToken ? `?token=${encodeURIComponent(jobToken)}` : "";
-    const response = await apiFetch(`/api/jobs/${jobId}${tokenQuery}`);
+    const headers = {};
+    if (jobToken) {
+      headers["X-DLDL-Job-Token"] = jobToken;
+    }
+    const response = await apiFetch(`/api/jobs/${jobId}`, { headers });
     const data = await response.json();
-    if (!data.ok) {
-      throw new Error(data.error);
+    if (!response.ok || !data.ok) {
+      throw new Error(apiErrorMessage(data, response.status));
     }
 
     const job = data.job;
@@ -521,12 +566,14 @@ async function pollJob(jobId, jobToken = currentJobToken) {
     renderHistory(job.history);
 
     if (job.status === "done") {
+      const completedJobId = jobId;
+      const completedJobToken = jobToken;
       currentJobId = null;
       currentJobToken = null;
       clearActiveJob();
       stopElapsedTimer();
       window.setTimeout(() => {
-        renderResult(job.result);
+        renderResult(job.result, completedJobId, completedJobToken);
         setSubmitting(false);
       }, prefersReducedMotion() ? 0 : 700);
       return;
@@ -589,6 +636,24 @@ function friendlyErrorMessage(rawMessage = "") {
     return "任务没有完成。详细原因已保留在处理记录中，可以更换链接或补充歌名和歌手后重试。";
   }
   return raw;
+}
+
+function apiErrorMessage(data, status) {
+  if (typeof data?.error === "string" && data.error.trim()) {
+    return data.error;
+  }
+  const details = Array.isArray(data?.detail) ? data.detail : [];
+  const fieldNames = details.flatMap((item) => Array.isArray(item?.loc) ? item.loc : []);
+  if (fieldNames.includes("track_url") || fieldNames.includes("spotify_url")) {
+    return "音乐链接过长，请检查是否粘贴了多余内容。";
+  }
+  if (fieldNames.includes("search_query")) {
+    return "补充的歌名和歌手信息过长，请缩短后重试。";
+  }
+  if (status === 422) {
+    return "输入内容不符合要求，请检查后重试。";
+  }
+  return "服务暂时无法处理这个请求，请稍后重试。";
 }
 
 function setSubmitting(running, retry = false) {
@@ -776,6 +841,8 @@ function updateElapsedTime() {
 function resetForNewTask() {
   clearActiveJob();
   currentJobId = null;
+  currentJobToken = null;
+  completedDownload = null;
   pollFailureCount = 0;
   stopElapsedTimer();
   startedAt = 0;
@@ -848,7 +915,7 @@ function renderHistory(items = []) {
   );
 }
 
-function renderResult(result) {
+function renderResult(result, jobId, jobToken) {
   resultTitle.textContent = result.title;
   resultTitle.title = result.title;
   trackTitle.textContent = result.artist || "未知歌手";
@@ -856,6 +923,17 @@ function renderResult(result) {
   outputAudioSpec.textContent = formatOutputAudioSpec(result);
   downloadLink.href = result.download_url;
   downloadLink.download = result.file_name;
+  completedDownload = result.download_method === "POST"
+    ? {
+        method: "POST",
+        url: result.download_url,
+        fileName: result.file_name,
+        jobId,
+        jobToken,
+      }
+    : null;
+  resultExpiry.dataset.tone = "neutral";
+  resultExpiry.textContent = "本地文件最多保留 24 小时，请及时下载。";
 
   if (result.thumbnail_url) {
     cover.src = result.thumbnail_url;
@@ -869,6 +947,17 @@ function renderResult(result) {
 
   resultPanel.classList.remove("hidden");
   appCard.classList.add("has-result");
+}
+
+function saveBlob(blob, fileName) {
+  const objectUrl = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = objectUrl;
+  anchor.download = fileName;
+  document.body.append(anchor);
+  anchor.click();
+  anchor.remove();
+  window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
 }
 
 function formatSourceAudioSpec(result) {
