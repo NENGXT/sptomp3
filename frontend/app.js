@@ -6,6 +6,7 @@ const accessFeedback = document.querySelector("#access-feedback");
 const appCard = document.querySelector(".app-card");
 const inputDeck = document.querySelector(".input-deck");
 const dropOverlay = document.querySelector(".drop-overlay");
+const prepareActionBand = document.querySelector(".prepare-action-band");
 const submitButton = form.querySelector(".prepare-button");
 const buttonProgressValue = document.querySelector("#button-progress-value");
 const pasteButton = document.querySelector("#paste-button");
@@ -24,13 +25,16 @@ const message = document.querySelector("#message");
 const statusDetail = document.querySelector("#status-detail");
 const editLinkButton = document.querySelector("#edit-link-button");
 const reconnectButton = document.querySelector("#reconnect-button");
+const retryTaskButton = document.querySelector("#retry-task-button");
+const cancelTaskButton = document.querySelector("#cancel-task-button");
+const firstUseGuide = document.querySelector("#first-use-guide");
+const dismissFirstUseButton = document.querySelector("#dismiss-first-use");
 const elapsedTime = document.querySelector("#elapsed-time");
 const progressLabel = document.querySelector("#progress-label");
 const historyList = document.querySelector("#history");
 const historyDetails = document.querySelector("#history-details");
 const progressbar = document.querySelector("#progressbar");
 const meterFill = document.querySelector("#meter-fill");
-const meterHead = document.querySelector("#meter-head");
 const stages = [...document.querySelectorAll("#stage-list li")];
 const resultPanel = document.querySelector("#result");
 const cover = document.querySelector("#cover");
@@ -45,6 +49,7 @@ const themeButtons = [...document.querySelectorAll("[data-theme-value]")];
 const activeJobStorageKey = "sptomp3.activeJob";
 const themeStorageKey = "dldl.theme";
 const inviteStorageKey = "dldl.inviteCode";
+const firstUseStorageKey = "dldl.firstUseSeen";
 const systemThemeQuery = window.matchMedia("(prefers-color-scheme: dark)");
 const noiseCanvas = document.querySelector("#ambient-noise");
 const noiseContext = noiseCanvas.getContext("2d", { alpha: true });
@@ -288,6 +293,56 @@ let currentJobId = null;
 let currentJobToken = null;
 let completedDownload = null;
 let pollFailureCount = 0;
+let isCancelling = false;
+let taskRunId = 0;
+
+const ERROR_PRESENTATIONS = {
+  INVALID_URL: {
+    message: "这个链接不是可处理的单曲页面。",
+    detail: "请换成 Spotify、网易云音乐、YouTube Music 或其他平台的单曲链接。",
+    retryable: false,
+  },
+  METADATA_FAILED: {
+    message: "暂时无法读取这首歌的信息。",
+    detail: "请稍后重试；如果仍然失败，可以更换平台链接。",
+    retryable: true,
+  },
+  NO_MATCH: {
+    message: "没有找到能够可靠确认的同一首歌。",
+    detail: "请在高级选项中补充歌名和歌手，或更换更明确的单曲链接。",
+    retryable: true,
+  },
+  SOURCE_UNAVAILABLE: {
+    message: "当前没有可用的音频来源。",
+    detail: "请稍后重试，或换一个音乐平台的单曲链接。",
+    retryable: true,
+  },
+  CONVERSION_FAILED: {
+    message: "音频文件生成失败。",
+    detail: "请重试一次；如果持续失败，可以降低音质后再生成。",
+    retryable: true,
+  },
+  QUEUE_FULL: {
+    message: "当前处理任务较多。",
+    detail: "请等待片刻后重试，不需要重复快速点击。",
+    retryable: true,
+  },
+  RATE_LIMITED: {
+    message: "短时间内提交次数过多。",
+    detail: "请根据提示等待一会儿，再重新提交任务。",
+    retryable: true,
+  },
+  CANCELLED: {
+    message: "任务已经取消。",
+    detail: "你可以修改链接或直接开始一个新任务。",
+    retryable: false,
+  },
+  INTERNAL_ERROR: {
+    message: "服务暂时无法完成这次处理。",
+    detail: "请稍后重试；如果问题持续出现，请把发生时间告诉维护者。",
+    retryable: true,
+  },
+};
 
 function storedInviteCode() {
   try {
@@ -306,12 +361,32 @@ function apiFetch(url, options = {}) {
   return fetch(url, { ...options, headers });
 }
 
+function jobTokenHeaders(jobToken) {
+  const headers = {};
+  if (jobToken) {
+    headers["X-DLDL-Job-Token"] = jobToken;
+  }
+  return headers;
+}
+
+function jobApiFetch(jobId, jobToken, action = "", options = {}) {
+  const suffix = action ? `/${action}` : "";
+  return apiFetch(`/api/jobs/${jobId}${suffix}`, {
+    ...options,
+    headers: {
+      ...jobTokenHeaders(jobToken),
+      ...(options.headers || {}),
+    },
+  });
+}
+
 async function initializeAccess() {
   try {
     const response = await fetch("/api/config");
     const config = await response.json();
     if (config.mode !== "shared") {
       updateUrlState();
+      showFirstUseGuide();
       restoreActiveJob();
       return;
     }
@@ -342,8 +417,25 @@ function unlockSharedApp() {
   accessGate.hidden = true;
   appCard.inert = false;
   updateUrlState();
+  showFirstUseGuide();
   restoreActiveJob();
 }
+
+function showFirstUseGuide() {
+  try {
+    if (window.localStorage.getItem(firstUseStorageKey) === "true") {
+      return;
+    }
+    firstUseGuide.hidden = false;
+    window.localStorage.setItem(firstUseStorageKey, "true");
+  } catch {
+    firstUseGuide.hidden = false;
+  }
+}
+
+dismissFirstUseButton.addEventListener("click", () => {
+  firstUseGuide.hidden = true;
+});
 
 accessForm.addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -387,11 +479,7 @@ pasteButton.addEventListener("click", async () => {
 });
 
 advancedToggle.addEventListener("click", () => {
-  const shouldOpen = advancedToggle.getAttribute("aria-expanded") !== "true";
-  advancedToggle.setAttribute("aria-expanded", String(shouldOpen));
-  advancedToggle.setAttribute("aria-label", shouldOpen ? "收起高级选项" : "展开高级选项");
-  advancedBody.setAttribute("aria-hidden", String(!shouldOpen));
-  advancedOptions.classList.toggle("is-open", shouldOpen);
+  setAdvancedOptionsOpen(advancedToggle.getAttribute("aria-expanded") !== "true");
 });
 
 inputDeck.addEventListener("dragenter", (event) => {
@@ -445,12 +533,39 @@ reconnectButton.addEventListener("click", () => {
     return;
   }
   pollFailureCount = 0;
-  reconnectButton.classList.add("hidden");
   setUi("重新连接", "正在重新读取本地任务状态。", "reconnecting");
-  pollJob(currentJobId);
+  configureStatusActions();
+  pollJob(currentJobId, currentJobToken, taskRunId);
 });
 
 newTaskButton.addEventListener("click", resetForNewTask);
+
+cancelTaskButton.addEventListener("click", async () => {
+  if (isCancelling || !isRunning || !currentJobId) {
+    return;
+  }
+  isCancelling = true;
+  cancelTaskButton.disabled = true;
+  cancelTaskButton.textContent = "正在取消…";
+  const jobId = currentJobId;
+  const jobToken = currentJobToken;
+  try {
+    const response = await jobApiFetch(jobId, jobToken, "cancel", { method: "POST" });
+    const data = await readApiPayload(response);
+    if (!response.ok || data?.ok === false) {
+      throw createApiError(data, response.status);
+    }
+    finishCancelledTask();
+  } catch (error) {
+    setUi("取消失败", "暂时无法确认任务是否已经停止。", "reconnecting");
+    statusDetail.textContent = "请重新连接任务状态，确认后再决定是否重新提交。";
+    configureStatusActions({ reconnect: true });
+  } finally {
+    isCancelling = false;
+    cancelTaskButton.disabled = false;
+    cancelTaskButton.textContent = "取消任务";
+  }
+});
 
 downloadLink.addEventListener("click", async (event) => {
   if (completedDownload?.method !== "POST") {
@@ -494,6 +609,16 @@ downloadLink.addEventListener("click", async (event) => {
 
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
+  startTask();
+});
+
+retryTaskButton.addEventListener("click", () => {
+  if (!isRunning) {
+    startTask();
+  }
+});
+
+async function startTask() {
   if (isRunning) {
     return;
   }
@@ -505,10 +630,8 @@ form.addEventListener("submit", async (event) => {
     return;
   }
 
-  resultPanel.classList.add("hidden");
-  appCard.classList.remove("has-result");
-  historyList.replaceChildren();
-  historyDetails.open = false;
+  clearResultState();
+  clearProcessingDetails();
   setUi("排队中", "任务正在进入本地处理队列。", "queued");
   setSubmitting(true);
   startElapsedTimer();
@@ -526,9 +649,9 @@ form.addEventListener("submit", async (event) => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    const data = await response.json();
+    const data = await readApiPayload(response);
     if (!response.ok || !data.ok) {
-      throw new Error(apiErrorMessage(data, response.status));
+      throw createApiError(data, response.status);
     }
     saveActiveJob({
       jobId: data.job_id,
@@ -539,58 +662,61 @@ form.addEventListener("submit", async (event) => {
     });
     currentJobId = data.job_id;
     currentJobToken = data.job_token || null;
+    setCancelActionVisible(true);
+    taskRunId += 1;
+    const runId = taskRunId;
     pollFailureCount = 0;
-    pollJob(data.job_id, currentJobToken);
+    pollJob(data.job_id, currentJobToken, runId);
   } catch (error) {
-    handleTaskError(error);
+    handleTaskError(error.code, error.message, error.retryable);
   }
-});
+}
 
-async function pollJob(jobId, jobToken = currentJobToken) {
+async function pollJob(jobId, jobToken = currentJobToken, runId = taskRunId) {
   try {
-    const headers = {};
-    if (jobToken) {
-      headers["X-DLDL-Job-Token"] = jobToken;
+    const response = await jobApiFetch(jobId, jobToken);
+    const data = await readApiPayload(response);
+    if (runId !== taskRunId) {
+      return;
     }
-    const response = await apiFetch(`/api/jobs/${jobId}`, { headers });
-    const data = await response.json();
     if (!response.ok || !data.ok) {
-      throw new Error(apiErrorMessage(data, response.status));
+      throw createApiError(data, response.status);
     }
 
     const job = data.job;
     pollFailureCount = 0;
-    reconnectButton.classList.add("hidden");
-    const visibleMessage = job.status === "error" ? friendlyErrorMessage(job.message) : job.message;
+    configureStatusActions();
+    const visibleMessage = job.status === "error" ? errorPresentation(job.error_code || job.code, job.message).message : job.message;
     setUi(labelByStatus[job.status] || job.status, visibleMessage, job.status);
     renderHistory(job.history);
 
     if (job.status === "done") {
       const completedJobId = jobId;
       const completedJobToken = jobToken;
-      currentJobId = null;
-      currentJobToken = null;
-      clearActiveJob();
-      stopElapsedTimer();
-      window.setTimeout(() => {
-        renderResult(job.result, completedJobId, completedJobToken);
-        setSubmitting(false);
-      }, prefersReducedMotion() ? 0 : 700);
+      finishActiveTask();
+      setSubmitting(false);
+      renderResult(job.result, completedJobId, completedJobToken);
       return;
     }
 
     if (job.status === "error") {
-      currentJobId = null;
-      currentJobToken = null;
-      clearActiveJob();
-      stopElapsedTimer();
+      finishActiveTask();
       historyDetails.open = false;
+      presentTaskFailure(job.error_code || job.code, job.message, job.retryable);
       setSubmitting(false, true);
       return;
     }
 
-    setTimeout(() => pollJob(jobId, jobToken), 1500);
+    if (job.status === "cancelled") {
+      finishCancelledTask();
+      return;
+    }
+
+    setTimeout(() => pollJob(jobId, jobToken, runId), 1500);
   } catch (error) {
+    if (runId !== taskRunId) {
+      return;
+    }
     pollFailureCount += 1;
     if (pollFailureCount <= 3) {
       setUi(
@@ -598,44 +724,135 @@ async function pollJob(jobId, jobToken = currentJobToken) {
         `页面暂时无法读取任务状态，正在进行第 ${pollFailureCount} / 3 次重试。`,
         "reconnecting",
       );
-      window.setTimeout(() => pollJob(jobId, jobToken), pollFailureCount * 1500);
+      window.setTimeout(() => pollJob(jobId, jobToken, runId), pollFailureCount * 1500);
       return;
     }
     setUi("连接中断", "页面仍然无法读取本地任务状态，任务可能还在后台运行。", "reconnecting");
     statusDetail.textContent = "点击重新连接或刷新页面继续读取；请不要重复提交同一个链接。";
-    reconnectButton.classList.remove("hidden");
+    configureStatusActions({ reconnect: true });
   }
 }
 
-function handleTaskError(error) {
+function handleTaskError(code, rawMessage, retryable) {
   appCard.classList.remove("has-result");
-  clearActiveJob();
-  stopElapsedTimer();
-  setUi("需要处理", friendlyErrorMessage(error.message), "error");
+  finishActiveTask();
+  presentTaskFailure(code, rawMessage, retryable);
   setSubmitting(false, true);
 }
 
 function friendlyErrorMessage(rawMessage = "") {
+  return errorPresentation(null, rawMessage).message;
+}
+
+function errorPresentation(code, rawMessage = "") {
+  const normalizedCode = normalizeErrorCode(code, rawMessage);
+  if (ERROR_PRESENTATIONS[normalizedCode]) {
+    return { code: normalizedCode, ...ERROR_PRESENTATIONS[normalizedCode] };
+  }
   const raw = String(rawMessage || "").trim();
-  if (!raw) {
-    return "任务没有完成，请检查链接后重试。";
+  const exposesTechnicalDetail = /traceback|file\s+["']|\.py\b|\/users\/|\\[a-z]:\\|ffmpeg.*(?:error|failed)|\{[^}]+\}/i.test(raw);
+  if (raw && raw.length <= 120 && !raw.includes("\n") && !exposesTechnicalDetail) {
+    return {
+      code: "LEGACY_ERROR",
+      message: raw,
+      detail: "请检查输入后重试；如果问题持续出现，可以更换平台链接。",
+      retryable: true,
+    };
   }
-  if (raw.includes("没有找到能严格确认") || raw.includes("没有候选通过严格匹配")) {
-    return "没有找到能可靠确认的同一首歌。为避免下载错歌，本次已停止；可以在高级选项里补充歌名和歌手后重试。";
+  return { code: "INTERNAL_ERROR", ...ERROR_PRESENTATIONS.INTERNAL_ERROR };
+}
+
+function normalizeErrorCode(code, rawMessage = "") {
+  const normalized = String(code || "").trim().toUpperCase();
+  if (ERROR_PRESENTATIONS[normalized]) {
+    return normalized;
   }
-  if (raw.includes("ffmpeg") || raw.includes("FFmpeg")) {
-    return "本机缺少 FFmpeg（音频转换工具），安装后才能生成 MP3。";
+  const raw = String(rawMessage || "").toLowerCase();
+  if (raw.includes("取消") || raw.includes("cancel")) return "CANCELLED";
+  if (raw.includes("频繁") || raw.includes("一分钟") || raw.includes("rate limit")) return "RATE_LIMITED";
+  if (raw.includes("队列") || raw.includes("queue")) return "QUEUE_FULL";
+  if (raw.includes("没有找到能严格确认") || raw.includes("没有候选通过严格匹配")) return "NO_MATCH";
+  if (raw.includes("metadata") || raw.includes("歌曲信息") || raw.includes("匿名访问令牌")) return "METADATA_FAILED";
+  if (raw.includes("音源") || raw.includes("source unavailable") || raw.includes("下载失败")) return "SOURCE_UNAVAILABLE";
+  if (raw.includes("ffmpeg") || raw.includes("转换失败") || raw.includes("conversion")) return "CONVERSION_FAILED";
+  if (raw.includes("链接") && (raw.includes("无效") || raw.includes("不支持"))) return "INVALID_URL";
+  return normalized;
+}
+
+function presentTaskFailure(code, rawMessage, retryableOverride) {
+  const presentation = errorPresentation(code, rawMessage);
+  const retryable = typeof retryableOverride === "boolean" ? retryableOverride : presentation.retryable;
+  setUi("需要处理", presentation.message, "error");
+  statusDetail.textContent = presentation.detail;
+  configureStatusActions({
+    retry: retryable,
+    edit: !retryable || ["INVALID_URL", "NO_MATCH"].includes(presentation.code),
+  });
+}
+
+function configureStatusActions({ retry = false, edit = false, reconnect = false } = {}) {
+  retryTaskButton.classList.toggle("hidden", !retry);
+  editLinkButton.classList.toggle("hidden", !edit);
+  reconnectButton.classList.toggle("hidden", !reconnect);
+}
+
+function clearProcessingDetails() {
+  historyList.replaceChildren();
+  historyDetails.open = false;
+  configureStatusActions();
+}
+
+function clearResultState() {
+  completedDownload = null;
+  downloadLink.removeAttribute("aria-busy");
+  downloadLink.removeAttribute("href");
+  downloadLink.removeAttribute("download");
+  resultTitle.textContent = "";
+  resultTitle.removeAttribute("title");
+  trackTitle.textContent = "";
+  sourceAudioSpec.textContent = "";
+  outputAudioSpec.textContent = "";
+  cover.removeAttribute("src");
+  cover.alt = "";
+  cover.hidden = true;
+  resultExpiry.dataset.tone = "neutral";
+  resultExpiry.textContent = "本地文件最多保留 24 小时，请及时下载。";
+  resultPanel.classList.add("hidden");
+  appCard.classList.remove("has-result");
+}
+
+function setAdvancedOptionsOpen(open) {
+  advancedToggle.setAttribute("aria-expanded", String(open));
+  advancedToggle.setAttribute("aria-label", open ? "收起高级选项" : "展开高级选项");
+  advancedBody.setAttribute("aria-hidden", String(!open));
+  advancedOptions.classList.toggle("is-open", open);
+}
+
+function setCancelActionVisible(visible) {
+  cancelTaskButton.classList.toggle("hidden", !visible);
+  prepareActionBand.classList.toggle("has-cancel-action", visible);
+}
+
+function finishActiveTask({ resetElapsed = false } = {}) {
+  taskRunId += 1;
+  currentJobId = null;
+  currentJobToken = null;
+  pollFailureCount = 0;
+  clearActiveJob();
+  stopElapsedTimer();
+  if (resetElapsed) {
+    startedAt = 0;
+    elapsedTime.textContent = "00:00";
   }
-  if (raw.includes("匿名访问令牌")) {
-    return "暂时无法读取 Spotify 的公开歌曲信息，请稍后重试，或换一个平台的单曲链接。";
-  }
-  if (raw.includes("搜索失败") || raw.includes("下载失败") || raw.includes("转换失败")) {
-    return "处理时遇到网络或音频转换问题。请检查网络后重试，详细原因保留在处理记录中。";
-  }
-  if (raw.includes("\n") || raw.length > 180) {
-    return "任务没有完成。详细原因已保留在处理记录中，可以更换链接或补充歌名和歌手后重试。";
-  }
-  return raw;
+}
+
+function finishCancelledTask() {
+  finishActiveTask({ resetElapsed: true });
+  clearProcessingDetails();
+  setSubmitting(false);
+  setUi(labelByStatus.idle, "等待一条音乐单曲链接。", "idle");
+  updateUrlState();
+  urlInput.focus({ preventScroll: true });
 }
 
 function apiErrorMessage(data, status) {
@@ -656,6 +873,21 @@ function apiErrorMessage(data, status) {
   return "服务暂时无法处理这个请求，请稍后重试。";
 }
 
+async function readApiPayload(response) {
+  try {
+    return await response.json();
+  } catch {
+    return null;
+  }
+}
+
+function createApiError(data, status) {
+  const error = new Error(apiErrorMessage(data, status));
+  error.code = data?.code || data?.error_code || (status === 429 ? "RATE_LIMITED" : "");
+  error.retryable = typeof data?.retryable === "boolean" ? data.retryable : undefined;
+  return error;
+}
+
 function setSubmitting(running, retry = false) {
   isRunning = running;
   form.setAttribute("aria-busy", String(running));
@@ -664,8 +896,13 @@ function setSubmitting(running, retry = false) {
   audioBitrateSelect.disabled = running;
   audioSampleRateSelect.disabled = running;
   pasteButton.disabled = running;
-  editLinkButton.classList.toggle("hidden", !retry);
   submitButton.classList.toggle("is-running", running);
+  if (!running) {
+    isCancelling = false;
+    setCancelActionVisible(false);
+    cancelTaskButton.disabled = false;
+    cancelTaskButton.textContent = "取消任务";
+  }
 
   submitButton.querySelector(".button-copy small").textContent = retry
     ? "检查或更换链接"
@@ -698,12 +935,7 @@ function setUi(label, text, status) {
   progressbar.setAttribute("aria-valuenow", String(progress));
   progressbar.setAttribute("aria-valuetext", `${progressLabel.textContent}，${progress}%`);
   meterFill.style.width = `${progress}%`;
-  meterHead.style.left = `${progress}%`;
   setButtonProgress(progress);
-  editLinkButton.classList.toggle("hidden", status !== "error");
-  if (status !== "reconnecting") {
-    reconnectButton.classList.add("hidden");
-  }
   updateStages(status);
 }
 
@@ -839,19 +1071,14 @@ function updateElapsedTime() {
 }
 
 function resetForNewTask() {
-  clearActiveJob();
-  currentJobId = null;
-  currentJobToken = null;
-  completedDownload = null;
-  pollFailureCount = 0;
-  stopElapsedTimer();
-  startedAt = 0;
-  elapsedTime.textContent = "00:00";
+  finishActiveTask({ resetElapsed: true });
   form.reset();
-  resultPanel.classList.add("hidden");
-  appCard.classList.remove("has-result");
-  historyList.replaceChildren();
-  historyDetails.open = false;
+  setAdvancedOptionsOpen(false);
+  dragDepth = 0;
+  inputDeck.dataset.drop = "false";
+  dropOverlay.hidden = true;
+  clearResultState();
+  clearProcessingDetails();
   setSubmitting(false);
   setUi(labelByStatus.idle, "等待一条音乐单曲链接。", "idle");
   updateUrlState();
@@ -899,8 +1126,10 @@ function restoreActiveJob() {
   startElapsedTimer(activeJob.startedAt);
   currentJobId = activeJob.jobId;
   currentJobToken = activeJob.jobToken || null;
+  taskRunId += 1;
+  setCancelActionVisible(true);
   pollFailureCount = 0;
-  pollJob(activeJob.jobId, currentJobToken);
+  pollJob(activeJob.jobId, currentJobToken, taskRunId);
   return true;
 }
 

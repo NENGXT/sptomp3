@@ -1,10 +1,66 @@
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
+from typing import Awaitable, Callable, TypeVar
 
 from ..downloader import DownloadError, fetch_track_metadata
-from ..jobs import JOBS, JOB_SEMAPHORE, cleanup_expired_artifacts, run_download_worker
+from ..errors import ErrorCode, public_error_message
+from ..jobs import (
+    JOBS,
+    JOB_SEMAPHORE,
+    Job,
+    cleanup_expired_artifacts,
+    cleanup_job_outputs,
+    run_download_worker,
+)
+from ..models import TrackMetadata
 from ..storage.identity_cache import TrackIdentityCache
+
+
+MAX_OPERATION_ATTEMPTS = 3
+RETRY_DELAYS_SECONDS = (0.25, 0.75)
+T = TypeVar("T")
+
+
+def _cancelled_error() -> DownloadError:
+    return DownloadError(public_error_message(ErrorCode.CANCELLED), code=ErrorCode.CANCELLED)
+
+
+async def _run_with_retries(
+    job: Job,
+    stage: str,
+    operation: Callable[[], Awaitable[T]],
+    *,
+    cleanup_before_retry: Callable[[], None] | None = None,
+) -> T:
+    for attempt in range(1, MAX_OPERATION_ATTEMPTS + 1):
+        if job.cancel_requested:
+            raise _cancelled_error()
+        try:
+            return await operation()
+        except DownloadError as exc:
+            if exc.code == ErrorCode.CANCELLED or job.cancel_requested:
+                raise _cancelled_error() from exc
+            if not exc.retryable or attempt >= MAX_OPERATION_ATTEMPTS:
+                raise
+            if cleanup_before_retry is not None:
+                cleanup_before_retry()
+            job.set_status(stage, f"临时连接失败，正在进行第 {attempt + 1} / {MAX_OPERATION_ATTEMPTS} 次尝试")
+            await asyncio.sleep(RETRY_DELAYS_SECONDS[attempt - 1])
+        except (TimeoutError, ConnectionError, OSError) as exc:
+            transient = DownloadError(
+                "上游服务连接暂时不可用。",
+                code=ErrorCode.SOURCE_UNAVAILABLE,
+                retryable=True,
+            )
+            if attempt >= MAX_OPERATION_ATTEMPTS:
+                raise transient from exc
+            if cleanup_before_retry is not None:
+                cleanup_before_retry()
+            job.set_status(stage, f"临时连接失败，正在进行第 {attempt + 1} / {MAX_OPERATION_ATTEMPTS} 次尝试")
+            await asyncio.sleep(RETRY_DELAYS_SECONDS[attempt - 1])
+    raise AssertionError("retry loop exited unexpectedly")
 
 
 async def run_download_job(
@@ -21,10 +77,15 @@ async def run_download_job(
     try:
         job.set_status("queued", "等待可用下载任务槽")
         async with JOB_SEMAPHORE:
+            if job.cancel_requested:
+                raise _cancelled_error()
             job.set_status("metadata", "正在读取原始音乐链接里的歌曲信息")
             metadata = cache.get(track_url)
             if metadata is None:
-                metadata = await fetch_track_metadata(track_url)
+                async def fetch_metadata() -> TrackMetadata:
+                    return await fetch_track_metadata(track_url)
+
+                metadata = await _run_with_retries(job, "metadata", fetch_metadata)
                 cache.put(track_url, metadata)
                 cache_note = "并已保存歌曲身份缓存"
             else:
@@ -33,20 +94,37 @@ async def run_download_job(
             job.set_status("metadata", f"已识别：{metadata.title}{artist_note}{cache_note}")
 
             job.set_status("downloading", "正在跨多个来源严格匹配同一首歌并下载")
-            job.result = await run_download_worker(
-                metadata,
-                download_dir,
-                search_query,
-                job.id,
-                audio_bitrate_kbps=audio_bitrate_kbps,
-                audio_sample_rate_hz=audio_sample_rate_hz,
+            async def download() -> dict:
+                return await run_download_worker(
+                    metadata,
+                    download_dir,
+                    search_query,
+                    job.id,
+                    audio_bitrate_kbps=audio_bitrate_kbps,
+                    audio_sample_rate_hz=audio_sample_rate_hz,
+                )
+
+            job.result = await _run_with_retries(
+                job,
+                "downloading",
+                download,
+                cleanup_before_retry=lambda: cleanup_job_outputs(download_dir, job.id),
             )
+            if job.cancel_requested:
+                cleanup_job_outputs(download_dir, job.id)
+                raise _cancelled_error()
             job.set_status("done", "MP3 已准备好")
     except DownloadError as exc:
-        job.error = str(exc)
-        job.set_status("error", str(exc))
-    except Exception as exc:
-        job.error = f"未知错误：{exc}"
+        job.error = public_error_message(exc.code)
+        job.code = exc.code.value
+        job.retryable = exc.retryable
+        terminal_status = "cancelled" if exc.code == ErrorCode.CANCELLED else "error"
+        if job.status != terminal_status:
+            job.set_status(terminal_status, job.error)
+    except Exception:
+        job.error = public_error_message(ErrorCode.INTERNAL_ERROR)
+        job.code = ErrorCode.INTERNAL_ERROR.value
+        job.retryable = False
         job.set_status("error", job.error)
     finally:
         cleanup_expired_artifacts(download_dir)

@@ -1137,6 +1137,38 @@ class StrictMatchingTests(unittest.TestCase):
         self.assertTrue(payload["cover_embedded"])
         self.assertNotIn("audio_url", payload["provider_matches"][0])
 
+    def test_download_result_payload_hides_private_provider_details(self) -> None:
+        result = DownloadResult(
+            title="Never Gonna Give You Up",
+            artist="Rick Astley",
+            album="Whenever You Need Somebody",
+            duration_seconds=213,
+            source_title="Authorized local source",
+            source_url="/Users/private/Music/source.flac",
+            file_name="Rick Astley - Never Gonna Give You Up.mp3",
+            file_path=Path("downloads/Rick Astley - Never Gonna Give You Up.mp3"),
+            thumbnail_url=None,
+            provider_matches=(
+                {
+                    "provider": "authorized",
+                    "page_url": "https://authorized.example/track?token=secret&v=public-id",
+                    "audio_url": "https://private.example/audio.flac?token=secret",
+                    "reason": "failed at /Users/private/providers.json?token=secret",
+                    "download_allowed": True,
+                },
+            ),
+        )
+
+        payload = app_jobs.download_result_to_payload(result)
+        provider_payload = payload["provider_matches"][0]
+
+        self.assertEqual(payload["source_url"], "local://authorized-audio")
+        self.assertEqual(provider_payload["page_url"], "https://authorized.example/track?v=public-id")
+        self.assertEqual(provider_payload["reason"], "provider 细节已隐藏。")
+        self.assertNotIn("audio_url", provider_payload)
+        self.assertNotIn("/Users/private", str(payload))
+        self.assertNotIn("secret", str(payload))
+
     def test_cleanup_expired_artifacts_removes_old_jobs_and_downloads(self) -> None:
         with TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)

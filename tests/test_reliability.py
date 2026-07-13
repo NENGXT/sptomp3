@@ -1,0 +1,307 @@
+import asyncio
+import sys
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from fastapi.testclient import TestClient
+import httpx
+
+from backend.downloader import fetch_spotify_direct_metadata
+from backend.errors import ErrorCode, classify_error_message, public_error_message
+from backend.jobs import ACTIVE_WORKERS, JOBS, Job, JobQueueFullError, cancel_job
+from backend.main import app
+from backend.models import DownloadError
+from backend.services.job_runner import _run_with_retries, run_download_job
+
+
+class ErrorClassificationTests(unittest.TestCase):
+    def test_required_error_codes_are_stable(self) -> None:
+        required = {
+            "INVALID_URL",
+            "METADATA_FAILED",
+            "NO_MATCH",
+            "SOURCE_UNAVAILABLE",
+            "CONVERSION_FAILED",
+            "QUEUE_FULL",
+            "RATE_LIMITED",
+            "CANCELLED",
+            "INTERNAL_ERROR",
+        }
+        self.assertTrue(required.issubset({code.value for code in ErrorCode}))
+
+    def test_common_download_failures_are_classified(self) -> None:
+        cases = {
+            "请输入一个音乐平台的 http(s) 歌曲链接。": (ErrorCode.INVALID_URL, False),
+            "无法从 Spotify 原链接读取歌曲信息。": (ErrorCode.METADATA_FAILED, False),
+            "无法从这个音乐平台链接读取足够可靠的歌曲身份信息。": (
+                ErrorCode.METADATA_FAILED,
+                False,
+            ),
+            "没有候选通过严格匹配。": (ErrorCode.NO_MATCH, False),
+            "搜索失败：connection timeout": (ErrorCode.SOURCE_UNAVAILABLE, True),
+            "ffmpeg 转换失败：private/path": (ErrorCode.CONVERSION_FAILED, False),
+            "任务已取消。": (ErrorCode.CANCELLED, False),
+            "unexpected secret response": (ErrorCode.INTERNAL_ERROR, False),
+        }
+        for message, expected in cases.items():
+            with self.subTest(message=message):
+                self.assertEqual(classify_error_message(message), expected)
+
+    def test_public_messages_do_not_include_internal_details(self) -> None:
+        secret = "/Users/private/token=abc123"
+        error = DownloadError(f"ffmpeg 转换失败：{secret}")
+        self.assertNotIn(secret, public_error_message(error.code))
+
+    def test_unknown_error_code_falls_back_to_internal_error(self) -> None:
+        error = DownloadError("unexpected worker payload", code="NOT_A_REAL_CODE")
+
+        self.assertEqual(error.code, ErrorCode.INTERNAL_ERROR)
+        self.assertFalse(error.retryable)
+
+
+class RetryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_spotify_connection_error_is_marked_retryable(self) -> None:
+        request = httpx.Request("GET", "https://open.spotify.com/api/token")
+        with patch(
+            "backend.downloader.request_spotify_anonymous_token",
+            new=AsyncMock(side_effect=httpx.ConnectError("private network detail", request=request)),
+        ):
+            with self.assertRaises(DownloadError) as raised:
+                await fetch_spotify_direct_metadata(
+                    "https://open.spotify.com/track/1234567890123456789012"
+                )
+        self.assertEqual(raised.exception.code, ErrorCode.METADATA_FAILED)
+        self.assertTrue(raised.exception.retryable)
+        self.assertNotIn("private network detail", str(raised.exception))
+
+    async def test_retryable_error_is_attempted_three_times(self) -> None:
+        job = Job(id="retry-job")
+        attempts = 0
+        cleanup_calls = 0
+
+        async def operation() -> str:
+            nonlocal attempts
+            attempts += 1
+            if attempts < 3:
+                raise DownloadError(
+                    "temporary upstream timeout",
+                    code=ErrorCode.SOURCE_UNAVAILABLE,
+                    retryable=True,
+                )
+            return "done"
+
+        def cleanup() -> None:
+            nonlocal cleanup_calls
+            cleanup_calls += 1
+
+        with patch("backend.services.job_runner.asyncio.sleep", new=AsyncMock()) as sleep:
+            result = await _run_with_retries(job, "downloading", operation, cleanup_before_retry=cleanup)
+
+        self.assertEqual(result, "done")
+        self.assertEqual(attempts, 3)
+        self.assertEqual(cleanup_calls, 2)
+        self.assertEqual(sleep.await_count, 2)
+        self.assertEqual(len([item for item in job.history if "次尝试" in item]), 2)
+
+    async def test_non_retryable_error_is_not_repeated(self) -> None:
+        job = Job(id="no-retry-job")
+        operation = AsyncMock(
+            side_effect=DownloadError("没有候选通过严格匹配。", code=ErrorCode.NO_MATCH)
+        )
+        with self.assertRaises(DownloadError):
+            await _run_with_retries(job, "downloading", operation)
+        self.assertEqual(operation.await_count, 1)
+        self.assertEqual(job.history, [])
+
+    async def test_retryable_error_stops_after_three_attempts(self) -> None:
+        job = Job(id="exhausted-retry-job")
+        operation = AsyncMock(
+            side_effect=DownloadError(
+                "temporary upstream timeout",
+                code=ErrorCode.SOURCE_UNAVAILABLE,
+                retryable=True,
+            )
+        )
+        with (
+            patch("backend.services.job_runner.asyncio.sleep", new=AsyncMock()) as sleep,
+            self.assertRaises(DownloadError) as raised,
+        ):
+            await _run_with_retries(job, "downloading", operation)
+        self.assertEqual(operation.await_count, 3)
+        self.assertEqual(sleep.await_count, 2)
+        self.assertEqual(raised.exception.code, ErrorCode.SOURCE_UNAVAILABLE)
+        self.assertTrue(raised.exception.retryable)
+
+    async def test_final_job_error_is_safe_and_structured(self) -> None:
+        job = Job(id="safe-error-job")
+        JOBS[job.id] = job
+        secret = "/Users/private/provider-response?token=abc"
+        try:
+            with (
+                TemporaryDirectory() as temp_dir,
+                patch(
+                    "backend.services.job_runner.fetch_track_metadata",
+                    new=AsyncMock(
+                        side_effect=DownloadError(
+                            f"unexpected {secret}", code=ErrorCode.INTERNAL_ERROR, retryable=False
+                        )
+                    ),
+                ),
+            ):
+                cache = MagicMock()
+                cache.get.return_value = None
+                await run_download_job(
+                    job.id,
+                    "https://example.com/song",
+                    None,
+                    -1,
+                    -1,
+                    Path(temp_dir),
+                    identity_cache=cache,
+                )
+            self.assertEqual(job.status, "error")
+            self.assertEqual(job.code, ErrorCode.INTERNAL_ERROR.value)
+            self.assertFalse(job.retryable)
+            self.assertNotIn(secret, job.error or "")
+            self.assertEqual(job.message, public_error_message(ErrorCode.INTERNAL_ERROR))
+        finally:
+            JOBS.pop(job.id, None)
+
+
+class CancellationTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.previous_jobs = dict(JOBS)
+        JOBS.clear()
+
+    async def asyncTearDown(self) -> None:
+        for process in list(ACTIVE_WORKERS.values()):
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+        ACTIVE_WORKERS.clear()
+        JOBS.clear()
+        JOBS.update(self.previous_jobs)
+
+    async def test_cancel_stops_process_and_cleans_only_its_outputs(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            output_dir = Path(temp_dir)
+            job = Job(id="abc123job")
+            JOBS[job.id] = job
+            process = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-c",
+                "import time; time.sleep(60)",
+                start_new_session=True,
+            )
+            ACTIVE_WORKERS[job.id] = process
+            own_files = [
+                output_dir / "song-abc123job.part",
+                output_dir / "song-abc123job.tmp",
+                output_dir / "song-abc123job.cover.jpg",
+                output_dir / "song-abc123job.tags.txt",
+            ]
+            other_file = output_dir / "other-otherjob999.mp3"
+            for path in [*own_files, other_file]:
+                path.write_bytes(b"test")
+
+            cancelled = await cancel_job(job.id, output_dir)
+
+            self.assertIs(cancelled, job)
+            self.assertEqual(job.status, "cancelled")
+            self.assertEqual(job.code, ErrorCode.CANCELLED.value)
+            self.assertIsNotNone(process.returncode)
+            self.assertNotIn(job.id, ACTIVE_WORKERS)
+            self.assertTrue(all(not path.exists() for path in own_files))
+            self.assertTrue(other_file.exists())
+
+
+class CancellationApiTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.client = TestClient(app)
+        self.previous_jobs = dict(JOBS)
+        JOBS.clear()
+
+    def tearDown(self) -> None:
+        JOBS.clear()
+        JOBS.update(self.previous_jobs)
+
+    def test_shared_mode_requires_job_token_to_cancel(self) -> None:
+        job = Job(id="protected-job")
+        JOBS[job.id] = job
+        environment = {"DLDL_MODE": "shared", "DLDL_INVITE_CODE": "friend-code"}
+        with patch.dict("os.environ", environment, clear=False):
+            denied = self.client.post(f"/api/jobs/{job.id}/cancel").json()
+            allowed = self.client.post(
+                f"/api/jobs/{job.id}/cancel",
+                headers={"X-DLDL-Job-Token": job.access_token},
+            ).json()
+        self.assertFalse(denied["ok"])
+        self.assertEqual(denied["code"], ErrorCode.ACCESS_DENIED.value)
+        self.assertTrue(allowed["ok"])
+        self.assertEqual(allowed["job"]["status"], "cancelled")
+
+    def test_personal_mode_can_cancel_without_token(self) -> None:
+        job = Job(id="personal-job")
+        JOBS[job.id] = job
+        with patch.dict("os.environ", {"DLDL_MODE": "personal"}, clear=False):
+            response = self.client.post(f"/api/jobs/{job.id}/cancel").json()
+        self.assertTrue(response["ok"])
+        self.assertEqual(response["job"]["code"], ErrorCode.CANCELLED.value)
+
+    def test_framework_validation_errors_use_structured_payload(self) -> None:
+        response = self.client.post("/api/prepare", json={"track_url": "x" * 2049})
+        payload = response.json()
+        self.assertEqual(response.status_code, 422)
+        self.assertEqual(payload["code"], ErrorCode.INVALID_REQUEST.value)
+        self.assertFalse(payload["retryable"])
+        self.assertNotIn("input", payload)
+
+    def test_missing_download_uses_structured_payload(self) -> None:
+        with patch.dict("os.environ", {"DLDL_MODE": "personal"}, clear=False):
+            response = self.client.get("/downloads/not-present.mp3")
+        payload = response.json()
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(payload["code"], ErrorCode.JOB_NOT_FOUND.value)
+        self.assertFalse(payload["retryable"])
+
+    def test_prepare_returns_stable_invalid_url_code(self) -> None:
+        with patch.dict("os.environ", {"DLDL_MODE": "personal"}, clear=False):
+            payload = self.client.post("/api/prepare", json={"track_url": "not-a-url"}).json()
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["code"], ErrorCode.INVALID_URL.value)
+        self.assertFalse(payload["retryable"])
+
+    def test_prepare_returns_retryable_queue_full_code(self) -> None:
+        with (
+            patch.dict("os.environ", {"DLDL_MODE": "personal"}, clear=False),
+            patch("backend.api.routes.create_job", side_effect=JobQueueFullError("private queue details")),
+        ):
+            payload = self.client.post(
+                "/api/prepare",
+                json={"track_url": "https://open.spotify.com/track/1234567890123456789012"},
+            ).json()
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["code"], ErrorCode.QUEUE_FULL.value)
+        self.assertTrue(payload["retryable"])
+        self.assertNotIn("private queue details", payload["error"])
+
+    def test_prepare_returns_retryable_rate_limit_code(self) -> None:
+        environment = {"DLDL_MODE": "shared", "DLDL_INVITE_CODE": "friend-code"}
+        with (
+            patch.dict("os.environ", environment, clear=False),
+            patch("backend.api.routes.SUBMISSION_LIMITER.allow", return_value=(False, "稍后再试")),
+        ):
+            payload = self.client.post(
+                "/api/prepare",
+                headers={"X-DLDL-Invite": "friend-code"},
+                json={"track_url": "https://open.spotify.com/track/1234567890123456789012"},
+            ).json()
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["code"], ErrorCode.RATE_LIMITED.value)
+        self.assertTrue(payload["retryable"])
+
+
+if __name__ == "__main__":
+    unittest.main()

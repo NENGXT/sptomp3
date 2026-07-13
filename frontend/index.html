@@ -14,7 +14,7 @@
         }
       } catch (_) {}
     </script>
-    <link rel="stylesheet" href="/styles.css?v=protected-download-27" />
+    <link rel="stylesheet" href="/styles.css?v=stability-cleanup-33" />
   </head>
   <body>
     <canvas id="ambient-noise" aria-hidden="true"></canvas>
@@ -54,6 +54,18 @@
         <div class="workspace">
           <section class="deck input-deck" data-drop="false" aria-labelledby="tool-title">
           <div class="drop-overlay" aria-hidden="true" hidden>把歌曲链接放在这里</div>
+          <aside id="first-use-guide" class="first-use-guide" aria-labelledby="first-use-title" hidden>
+            <div>
+              <p class="eyebrow">QUICK START</p>
+              <h2 id="first-use-title">第一次使用</h2>
+            </div>
+            <ul>
+              <li>粘贴单曲页面链接</li>
+              <li>核对后生成 MP3</li>
+              <li>只处理已获授权的内容</li>
+            </ul>
+            <button id="dismiss-first-use" type="button" aria-label="关闭首次使用说明">×</button>
+          </aside>
           <h2 id="tool-title" class="deck-intro">粘贴音乐链接，生成 MP3</h2>
           <ul class="platform-strip" aria-label="支持的平台">
             <li>Spotify</li>
@@ -135,6 +147,7 @@
                   <strong id="button-progress-value">0%</strong>
                 </span>
               </button>
+              <button id="cancel-task-button" class="cancel-task-button hidden" type="button">取消任务</button>
             </div>
           </form>
           </section>
@@ -152,12 +165,13 @@
             </div>
           </div>
 
-          <div class="mini-disc" aria-hidden="true"><span></span></div>
-
           <p id="message" class="status-message">等待一条音乐单曲链接。</p>
           <p id="status-detail" class="status-detail">贴入链接后，三个处理阶段会依次点亮。</p>
-          <button id="edit-link-button" class="status-action hidden" type="button">回到输入框修改链接 ↖</button>
-          <button id="reconnect-button" class="status-action hidden" type="button">重新连接任务 ↻</button>
+          <div class="status-actions">
+            <button id="retry-task-button" class="status-action hidden" type="button">重试任务</button>
+            <button id="edit-link-button" class="status-action hidden" type="button">回到输入框修改链接</button>
+            <button id="reconnect-button" class="status-action hidden" type="button">重新连接任务</button>
+          </div>
 
           <div class="meter-caption">
             <span id="progress-label">尚未开始</span>
@@ -173,7 +187,6 @@
             aria-valuenow="0"
           >
             <span id="meter-fill"></span>
-            <i id="meter-head" aria-hidden="true"></i>
           </div>
 
           <ol id="stage-list" class="stage-list">
@@ -222,6 +235,6 @@
         </footer>
       </article>
     </main>
-    <script src="/app.js?v=protected-download-27"></script>
+    <script src="/app.js?v=stability-cleanup-33"></script>
   </body>
 </html>

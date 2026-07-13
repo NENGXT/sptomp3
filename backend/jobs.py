@@ -11,8 +11,10 @@ import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from .download import AUTO_AUDIO_OPTION
+from .errors import ErrorCode, public_error_message
 from .models import DownloadError, DownloadResult, TrackMetadata
 
 
@@ -38,6 +40,9 @@ class Job:
     message: str = "等待开始"
     result: dict[str, Any] | None = None
     error: str | None = None
+    code: str | None = None
+    retryable: bool = False
+    cancel_requested: bool = False
     history: list[str] = field(default_factory=list)
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
@@ -50,12 +55,13 @@ class Job:
 
 
 JOBS: dict[str, Job] = {}
+ACTIVE_WORKERS: dict[str, asyncio.subprocess.Process] = {}
 JOB_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
 LAST_CLEANUP_AT = 0.0
 
 
 def create_job() -> Job:
-    active_jobs = sum(1 for job in JOBS.values() if job.status not in {"done", "error"})
+    active_jobs = sum(1 for job in JOBS.values() if job.status not in {"done", "error", "cancelled"})
     if active_jobs >= MAX_ACTIVE_JOBS:
         raise JobQueueFullError(f"当前已有 {active_jobs} 个任务等待或运行，请稍后再试。")
     job = Job(id=uuid.uuid4().hex)
@@ -72,11 +78,42 @@ def get_job_payload(job_id: str) -> dict[str, Any] | None:
     return payload
 
 
+PUBLIC_SOURCE_QUERY_KEYS = {"v", "list"}
+PRIVATE_DETAIL_MARKERS = ("/", "\\", "?", "token", "secret", "key", "authorization", "bearer")
+
+
+def public_source_url(value: str) -> str:
+    parsed = urlparse(value)
+    if parsed.scheme in {"http", "https"}:
+        query = urlencode(
+            [
+                (key, item_value)
+                for key, item_value in parse_qsl(parsed.query, keep_blank_values=True)
+                if key in PUBLIC_SOURCE_QUERY_KEYS
+            ]
+        )
+        return urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", query, ""))
+    if parsed.scheme == "file" or Path(value).expanduser().is_absolute():
+        return "local://authorized-audio"
+    return value
+
+
+def public_provider_reason(value: str | None) -> str | None:
+    if not value:
+        return value
+    normalized = value.casefold()
+    if any(marker in normalized for marker in PRIVATE_DETAIL_MARKERS):
+        return "provider 细节已隐藏。"
+    return value
+
+
 def download_result_to_payload(result: DownloadResult) -> dict[str, Any]:
     provider_matches = []
     for item in result.provider_matches:
         safe_item = dict(item)
         safe_item.pop("audio_url", None)
+        safe_item["page_url"] = public_source_url(str(safe_item["page_url"])) if safe_item.get("page_url") else None
+        safe_item["reason"] = public_provider_reason(safe_item.get("reason"))
         provider_matches.append(safe_item)
 
     return {
@@ -85,7 +122,7 @@ def download_result_to_payload(result: DownloadResult) -> dict[str, Any]:
         "album": result.album,
         "duration_seconds": result.duration_seconds,
         "source_title": result.source_title,
-        "source_url": result.source_url,
+        "source_url": public_source_url(result.source_url),
         "file_name": result.file_name,
         "download_url": f"/downloads/{result.file_name}",
         "thumbnail_url": result.thumbnail_url,
@@ -121,6 +158,9 @@ async def run_download_worker(
     audio_bitrate_kbps: int = AUTO_AUDIO_OPTION,
     audio_sample_rate_hz: int = AUTO_AUDIO_OPTION,
 ) -> dict[str, Any]:
+    job = JOBS.get(job_id)
+    if job is not None and job.cancel_requested:
+        raise DownloadError(public_error_message(ErrorCode.CANCELLED), code=ErrorCode.CANCELLED)
     request = json.dumps(
         {
             "metadata": asdict(metadata),
@@ -145,22 +185,65 @@ async def run_download_worker(
         env=environment,
         start_new_session=os.name != "nt",
     )
+    ACTIVE_WORKERS[job_id] = process
+    if job is not None and job.cancel_requested:
+        await terminate_worker_process(process)
+        ACTIVE_WORKERS.pop(job_id, None)
+        cleanup_job_outputs(output_dir, job_id)
+        raise DownloadError(public_error_message(ErrorCode.CANCELLED), code=ErrorCode.CANCELLED)
 
     try:
         stdout, stderr = await asyncio.wait_for(process.communicate(request), timeout=max(timeout_seconds, 1))
     except TimeoutError as exc:
         await terminate_worker_process(process)
         cleanup_job_outputs(output_dir, job_id)
-        raise DownloadError(f"下载任务超过 {timeout_seconds // 60} 分钟，相关进程已终止。") from exc
+        raise DownloadError(
+            f"下载任务超过 {timeout_seconds // 60} 分钟，相关进程已终止。",
+            code=ErrorCode.SOURCE_UNAVAILABLE,
+            retryable=False,
+        ) from exc
+    finally:
+        if ACTIVE_WORKERS.get(job_id) is process:
+            ACTIVE_WORKERS.pop(job_id, None)
+
+    job = JOBS.get(job_id)
+    if job is not None and job.cancel_requested:
+        cleanup_job_outputs(output_dir, job_id)
+        raise DownloadError(public_error_message(ErrorCode.CANCELLED), code=ErrorCode.CANCELLED)
 
     worker_payload = parse_worker_result(stdout.decode("utf-8", errors="replace"))
     if process.returncode != 0 or not worker_payload.get("ok"):
         detail = str(worker_payload.get("error") or stderr.decode("utf-8", errors="replace").strip())
-        raise DownloadError(detail or "下载子进程没有返回可用结果。")
+        raise DownloadError(
+            detail or "下载子进程没有返回可用结果。",
+            code=worker_payload.get("code"),
+            retryable=bool(worker_payload.get("retryable", False)),
+        )
     result = worker_payload.get("result")
     if not isinstance(result, dict):
         raise DownloadError("下载子进程返回了无效结果。")
     return result
+
+
+async def cancel_job(job_id: str, output_dir: Path) -> Job | None:
+    job = JOBS.get(job_id)
+    if job is None:
+        return None
+    if job.status in {"done", "error", "cancelled"}:
+        return job
+    job.cancel_requested = True
+    process = ACTIVE_WORKERS.get(job_id)
+    if process is not None:
+        await terminate_worker_process(process)
+        if ACTIVE_WORKERS.get(job_id) is process:
+            ACTIVE_WORKERS.pop(job_id, None)
+    cleanup_job_outputs(output_dir, job_id)
+    job.error = public_error_message(ErrorCode.CANCELLED)
+    job.code = ErrorCode.CANCELLED.value
+    job.retryable = False
+    if job.status != "cancelled":
+        job.set_status("cancelled", job.error)
+    return job
 
 
 def parse_worker_result(stdout: str) -> dict[str, Any]:
@@ -225,7 +308,7 @@ def cleanup_expired_artifacts(download_dir: Path, now: float | None = None) -> N
     expired_job_ids = [
         job_id
         for job_id, job in JOBS.items()
-        if job.status in {"done", "error"} and current - job.updated_at > JOB_RETENTION_SECONDS
+        if job.status in {"done", "error", "cancelled"} and current - job.updated_at > JOB_RETENTION_SECONDS
     ]
     for job_id in expired_job_ids:
         JOBS.pop(job_id, None)
