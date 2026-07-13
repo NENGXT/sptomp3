@@ -15,15 +15,15 @@
   --control: #ddd6c9;
   --control-hover: #d3cbbd;
   --disabled: #d9d3c8;
-  --accent: #b74432;
-  --accent-strong: #963526;
-  --accent-ink: #fffaf3;
-  --success-line: #7d9b90;
-  --error-line: #ba817c;
-  --error: #a3302b;
+  --accent: #1db954;
+  --accent-strong: #168f40;
+  --accent-ink: #07150c;
+  --success-line: #73a986;
+  --error-line: #d39a9a;
+  --error: #c62828;
   --shadow: 0 20px 60px rgba(49, 42, 31, .16);
   --noise-dot: #312e29;
-  --noise-accent: #b74432;
+  --noise-accent: #1db954;
   --noise-opacity: .28;
   --mono: "Geist Mono", "IBM Plex Mono", "SFMono-Regular", Consolas, monospace;
   --sans: "Noto Sans SC", "PingFang SC", "Hiragino Sans GB", sans-serif;
@@ -46,15 +46,15 @@
   --control: #3a3832;
   --control-hover: #45423b;
   --disabled: #36342f;
-  --accent: #e16952;
-  --accent-strong: #ee7b63;
-  --accent-ink: #22130f;
-  --success-line: #56766b;
-  --error-line: #85504b;
-  --error: #ff817a;
+  --accent: #1ed760;
+  --accent-strong: #35e879;
+  --accent-ink: #06140b;
+  --success-line: #4f8060;
+  --error-line: #8f4c4c;
+  --error: #ff6b6b;
   --shadow: 0 24px 72px rgba(0, 0, 0, .34);
   --noise-dot: #e5ddcf;
-  --noise-accent: #e16952;
+  --noise-accent: #1ed760;
   --noise-opacity: .2;
 }
 
@@ -76,15 +76,15 @@
     --control: #3a3832;
     --control-hover: #45423b;
     --disabled: #36342f;
-    --accent: #e16952;
-    --accent-strong: #ee7b63;
-    --accent-ink: #22130f;
-    --success-line: #56766b;
-    --error-line: #85504b;
-    --error: #ff817a;
+    --accent: #1ed760;
+    --accent-strong: #35e879;
+    --accent-ink: #06140b;
+    --success-line: #4f8060;
+    --error-line: #8f4c4c;
+    --error: #ff6b6b;
     --shadow: 0 24px 72px rgba(0, 0, 0, .34);
     --noise-dot: #e5ddcf;
-    --noise-accent: #e16952;
+    --noise-accent: #1ed760;
     --noise-opacity: .2;
   }
 }
@@ -270,6 +270,23 @@ a { color: inherit; }
   border-bottom: 1px solid var(--line);
   transition: border-color .32s ease;
 }
+.first-use-guide {
+  position: relative;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 16px;
+  margin: -8px 0 24px;
+  padding: 13px 44px 13px 14px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--field) 72%, transparent);
+}
+.first-use-guide h2 { font-size: 12px; letter-spacing: 0; white-space: nowrap; }
+.first-use-guide .eyebrow { margin-bottom: 3px; font-size: 7px; }
+.first-use-guide ul { display: flex; flex-wrap: wrap; gap: 5px 16px; margin: 0; padding: 0; color: var(--muted); font-size: 9px; list-style: none; }
+.first-use-guide li::before { content: "·"; margin-right: 5px; color: var(--accent); }
+.first-use-guide button { position: absolute; top: 8px; right: 8px; width: 32px; height: 32px; border: 0; background: transparent; color: var(--soft); font-size: 18px; cursor: pointer; }
 .app-card.has-result .input-deck { display: none; }
 .status-deck { display: none; }
 .status-deck[data-status="error"],
@@ -281,8 +298,6 @@ a { color: inherit; }
 
 .status-deck[data-status="error"] .status-topline,
 .status-deck[data-status="reconnecting"] .status-topline,
-.status-deck[data-status="error"] .status-detail,
-.status-deck[data-status="reconnecting"] .status-detail,
 .status-deck[data-status="error"] .meter-caption,
 .status-deck[data-status="reconnecting"] .meter-caption,
 .status-deck[data-status="error"] .meter,
@@ -518,9 +533,17 @@ summary::-webkit-details-marker { display: none; }
 .option-preview-note { margin: 8px 0 0; color: var(--soft); font: 9px/1.45 var(--mono); }
 
 .prepare-action-band {
-  display: grid;
-  place-items: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
   min-height: 116px;
+}
+
+.prepare-action-band.has-cancel-action {
+  min-height: 134px;
+  padding-top: 18px;
 }
 
 .prepare-button {
@@ -611,9 +634,9 @@ summary::-webkit-details-marker { display: none; }
   justify-content: center;
   gap: 12px;
   padding: 0 18px;
-  color: var(--ink);
+  color: #050805;
   font: 700 11px/1 var(--mono);
-  text-shadow: 0 1px 3px var(--card);
+  text-shadow: none;
   opacity: 0;
   transform: translateY(8px);
   transition: opacity .24s ease .08s, transform .28s ease .08s;
@@ -680,8 +703,6 @@ summary::-webkit-details-marker { display: none; }
 }
 
 .time-readout small { color: var(--soft); font-size: 9px; }
-.mini-disc { display: none; }
-
 .status-message {
   min-height: 24px;
   margin: 20px 0 0;
@@ -696,6 +717,14 @@ summary::-webkit-details-marker { display: none; }
   font-size: 10px;
 }
 
+.status-deck[data-status="error"] .status-detail,
+.status-deck[data-status="reconnecting"] .status-detail {
+  min-height: 0;
+  margin-bottom: 6px;
+}
+
+.status-actions { display: flex; flex-wrap: wrap; gap: 6px 18px; }
+
 .status-action {
   min-height: 44px;
   padding: 0;
@@ -707,6 +736,23 @@ summary::-webkit-details-marker { display: none; }
   text-underline-offset: 3px;
   cursor: pointer;
 }
+
+.cancel-task-button {
+  width: min(100%, 240px);
+  min-height: 36px;
+  margin: 0;
+  padding: 0 10px;
+  border: 0;
+  background: transparent;
+  color: var(--soft);
+  font: 600 9px/1 var(--mono);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+  transform: translateY(-10px);
+}
+.cancel-task-button:hover { color: var(--error); }
+.cancel-task-button:disabled { cursor: wait; opacity: .55; }
 
 .meter-caption {
   display: flex;
@@ -725,7 +771,6 @@ summary::-webkit-details-marker { display: none; }
 }
 
 #meter-fill { display: block; width: 0; height: 100%; background: var(--accent); transition: width .4s ease; }
-#meter-head { display: none; }
 
 .stage-list { display: grid; grid-template-columns: repeat(3, 1fr); gap: 7px; margin-top: 15px; }
 
@@ -890,6 +935,8 @@ footer p { max-width: 74ch; margin: 0; text-align: left; line-height: 1.65; }
   .brand-lockup span { font-size: 8px; }
   .masthead > p { display: none; }
   .deck { padding: 26px 20px; }
+  .first-use-guide { grid-template-columns: 1fr; gap: 8px; margin-top: -6px; padding: 13px 42px 13px 13px; }
+  .first-use-guide ul { display: grid; gap: 3px; }
   .input-deck { padding-bottom: 0; }
   .deck h2, .status-deck h2 { font-size: 18px; }
   .deck h2.deck-intro { margin-top: 0; font-size: 16px; }

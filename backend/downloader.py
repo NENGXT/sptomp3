@@ -27,6 +27,7 @@ from .download import (
     ensure_runtime_dependencies,
     normalize_audio_output_options,
 )
+from .errors import ErrorCode
 from .models import Candidate, DownloadError, DownloadResult, ProviderMatch, Selection, TrackMetadata
 from .providers import ProviderAttempt, run_provider_attempts
 from .text_matching import artist_matches, normalize_for_match, normalized_tokens, split_artist_names
@@ -279,6 +280,16 @@ async def fetch_spotify_direct_metadata(spotify_url: str) -> TrackMetadata | Non
     try:
         token = await request_spotify_anonymous_token()
         gid = spotify_track_id_to_gid(track_id)
+    except DownloadError as exc:
+        if exc.retryable:
+            raise
+        return None
+    except (httpx.HTTPError, TimeoutError) as exc:
+        raise DownloadError(
+            "Spotify 元数据服务连接暂时不可用。",
+            code=ErrorCode.METADATA_FAILED,
+            retryable=True,
+        ) from exc
     except Exception:
         return None
 
@@ -288,22 +299,33 @@ async def fetch_spotify_direct_metadata(spotify_url: str) -> TrackMetadata | Non
         "accept": "application/json",
         "user-agent": "Mozilla/5.0",
     }
-    data: dict[str, Any] | None = None
-    async with httpx.AsyncClient(timeout=HTTP_METADATA_TIMEOUT, follow_redirects=True, headers=headers) as client:
-        for attempt in range(2):
-            try:
-                response = await client.get(endpoint, params={"market": "from_token"})
-                if response.status_code >= 400:
-                    return None
-                parsed = response.json()
-                data = parsed if isinstance(parsed, dict) else None
-                break
-            except (httpx.HTTPError, ValueError):
-                if attempt == 1:
-                    return None
-                await asyncio.sleep(0.2)
-    if data is None:
+    try:
+        async with httpx.AsyncClient(
+            timeout=HTTP_METADATA_TIMEOUT,
+            follow_redirects=True,
+            headers=headers,
+        ) as client:
+            response = await client.get(endpoint, params={"market": "from_token"})
+            if response.status_code >= 500:
+                raise DownloadError(
+                    "Spotify 元数据服务暂时不可用。",
+                    code=ErrorCode.METADATA_FAILED,
+                    retryable=True,
+                )
+            if response.status_code >= 400:
+                return None
+            parsed = response.json()
+    except DownloadError:
+        raise
+    except (httpx.HTTPError, ValueError) as exc:
+        raise DownloadError(
+            "Spotify 元数据服务连接暂时不可用。",
+            code=ErrorCode.METADATA_FAILED,
+            retryable=True,
+        ) from exc
+    if not isinstance(parsed, dict):
         return None
+    data = parsed
 
     title = _optional_text(data.get("name"))
     if not title:
@@ -691,7 +713,7 @@ def load_authorized_provider_manifest_matches(metadata: TrackMetadata) -> list[P
                 page_url=None,
                 audio_url=None,
                 score=0,
-                reason=f"授权 provider manifest 不存在：{path}",
+                reason="授权 provider manifest 不存在。",
             )
         ]
 
@@ -709,7 +731,7 @@ def load_authorized_provider_manifest_matches(metadata: TrackMetadata) -> list[P
                 page_url=None,
                 audio_url=None,
                 score=0,
-                reason=f"授权 provider manifest 无法读取：{exc}",
+                reason="授权 provider manifest 无法读取。",
             )
         ]
 

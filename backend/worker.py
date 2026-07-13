@@ -8,6 +8,7 @@ from typing import Any
 
 from .download import AUTO_AUDIO_OPTION
 from .downloader import download_mp3_for_track
+from .errors import ErrorCode, public_error_message
 from .jobs import WORKER_RESULT_PREFIX, download_result_to_payload
 from .models import DownloadError, TrackMetadata
 
@@ -31,10 +32,24 @@ async def run() -> int:
         emit_result({"ok": True, "result": download_result_to_payload(result)})
         return 0
     except DownloadError as exc:
-        emit_result({"ok": False, "error": str(exc)})
+        emit_result(
+            {
+                "ok": False,
+                "error": public_error_message(exc.code),
+                "code": exc.code.value,
+                "retryable": exc.retryable,
+            }
+        )
         return 2
-    except Exception as exc:
-        emit_result({"ok": False, "error": f"下载子进程异常：{exc}"})
+    except Exception:
+        emit_result(
+            {
+                "ok": False,
+                "error": public_error_message(ErrorCode.INTERNAL_ERROR),
+                "code": ErrorCode.INTERNAL_ERROR.value,
+                "retryable": False,
+            }
+        )
         return 3
 
 

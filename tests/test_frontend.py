@@ -78,6 +78,8 @@ class FrontendContractTests(unittest.TestCase):
             "elapsed-time",
             "progress-label",
             "new-task-button",
+            "retry-task-button",
+            "cancel-task-button",
         }
         self.assertTrue(required_ids.issubset(self.ids))
         self.assertIn("回到输入框修改链接", self.html)
@@ -108,8 +110,27 @@ class FrontendContractTests(unittest.TestCase):
 
     def test_technical_errors_have_plain_language_summaries(self) -> None:
         self.assertIn("friendlyErrorMessage", self.javascript)
-        self.assertIn("FFmpeg（音频转换工具）", self.javascript)
-        self.assertIn("详细原因保留在处理记录中", self.javascript)
+        self.assertIn("errorPresentation", self.javascript)
+        self.assertIn("exposesTechnicalDetail", self.javascript)
+        self.assertIn("服务暂时无法完成这次处理", self.javascript)
+
+    def test_stable_error_codes_have_actionable_chinese_presentations(self) -> None:
+        expected_codes = (
+            "INVALID_URL",
+            "METADATA_FAILED",
+            "NO_MATCH",
+            "SOURCE_UNAVAILABLE",
+            "CONVERSION_FAILED",
+            "QUEUE_FULL",
+            "RATE_LIMITED",
+            "CANCELLED",
+            "INTERNAL_ERROR",
+        )
+        for code in expected_codes:
+            self.assertIn(f"{code}:", self.javascript)
+        self.assertIn("presentation.message", self.javascript)
+        self.assertIn("presentation.detail", self.javascript)
+        self.assertIn("normalizeErrorCode", self.javascript)
 
     def test_frontend_matches_backend_input_limits_and_validation_errors(self) -> None:
         self.assertIn('maxlength="2048"', self.html)
@@ -190,8 +211,19 @@ class FrontendContractTests(unittest.TestCase):
     def test_primary_action_is_centered_without_decorative_arrow(self) -> None:
         self.assertIn('class="prepare-action-band"', self.html)
         self.assertIn(".prepare-action-band", self.css)
-        self.assertIn("place-items: center", self.css)
+        self.assertIn("flex-direction: column", self.css)
+        self.assertIn("align-items: center", self.css)
+        self.assertIn("width: min(100%, 240px)", self.css)
+        self.assertIn("min-height: 116px", self.css)
+        self.assertIn(".prepare-action-band.has-cancel-action", self.css)
+        self.assertIn('prepareActionBand.classList.toggle("has-cancel-action", visible)', self.javascript)
+        self.assertIn("transform: translateY(-10px)", self.css)
         self.assertNotIn("button-arrow", self.html)
+
+    def test_progress_copy_is_flat_black_without_shadow(self) -> None:
+        self.assertIn("color: #050805", self.css)
+        self.assertIn("text-shadow: none", self.css)
+        self.assertNotIn("text-shadow: 0 1px 3px var(--card)", self.css)
 
     def test_footer_uses_a_standard_rights_disclaimer(self) -> None:
         self.assertIn("© 2026 DLDL", self.html)
@@ -229,7 +261,7 @@ class FrontendContractTests(unittest.TestCase):
         self.assertIn("jobToken: data.job_token", self.javascript)
         self.assertNotIn("encodeURIComponent(jobToken)", self.javascript)
         self.assertIn('headers["X-DLDL-Job-Token"] = jobToken', self.javascript)
-        self.assertIn('apiFetch(`/api/jobs/${jobId}`, { headers })', self.javascript)
+        self.assertIn("jobApiFetch(jobId, jobToken)", self.javascript)
 
     def test_shared_download_uses_protected_post_while_personal_keeps_link(self) -> None:
         self.assertIn('completedDownload?.method !== "POST"', self.javascript)
@@ -240,6 +272,60 @@ class FrontendContractTests(unittest.TestCase):
         self.assertIn("URL.createObjectURL(blob)", self.javascript)
         self.assertIn("downloadLink.href = result.download_url", self.javascript)
         self.assertIn('result.download_method === "POST"', self.javascript)
+
+    def test_running_job_can_be_cancelled_once_with_protected_header(self) -> None:
+        self.assertIn('id="cancel-task-button"', self.html)
+        self.assertIn("if (isCancelling || !isRunning || !currentJobId)", self.javascript)
+        self.assertIn('jobApiFetch(jobId, jobToken, "cancel", { method: "POST" })', self.javascript)
+        self.assertIn('headers["X-DLDL-Job-Token"] = jobToken', self.javascript)
+        self.assertIn("cancelTaskButton.disabled = true", self.javascript)
+        self.assertIn("finishCancelledTask()", self.javascript)
+
+    def test_cancel_returns_directly_to_ready_form_without_result_card(self) -> None:
+        self.assertNotIn('.status-deck[data-status="cancelled"]', self.css)
+        self.assertIn('setUi(labelByStatus.idle, "等待一条音乐单曲链接。", "idle")', self.javascript)
+        self.assertIn("updateUrlState()", self.javascript)
+        self.assertNotIn('setUi("已取消"', self.javascript)
+
+    def test_terminal_states_share_cleanup_without_stale_controls(self) -> None:
+        self.assertIn("function finishActiveTask", self.javascript)
+        self.assertIn("function clearProcessingDetails", self.javascript)
+        self.assertIn("function clearResultState", self.javascript)
+        self.assertIn("finishActiveTask({ resetElapsed: true })", self.javascript)
+        self.assertIn("setCancelActionVisible(false)", self.javascript)
+        self.assertIn('cancelTaskButton.textContent = "取消任务"', self.javascript)
+        self.assertIn("configureStatusActions()", self.javascript)
+        self.assertNotIn("meterHead", self.javascript)
+        self.assertNotIn('class="mini-disc"', self.html)
+
+    def test_brand_accent_is_spotify_style_green_without_orange_residue(self) -> None:
+        self.assertIn("--accent: #1db954", self.css.lower())
+        self.assertIn("--accent: #1ed760", self.css.lower())
+        for old_color in ("#b74432", "#963526", "#e16952", "#ee7b63", "#22130f"):
+            self.assertNotIn(old_color, self.css.lower())
+
+    def test_backend_retryable_flag_controls_retry_action(self) -> None:
+        self.assertIn("presentTaskFailure(job.error_code || job.code, job.message, job.retryable)", self.javascript)
+        self.assertIn('typeof retryableOverride === "boolean"', self.javascript)
+        self.assertIn('typeof data?.retryable === "boolean"', self.javascript)
+
+    def test_retry_reconnect_and_new_task_are_distinct_actions(self) -> None:
+        self.assertIn('id="retry-task-button"', self.html)
+        self.assertIn('id="reconnect-button"', self.html)
+        self.assertIn('id="new-task-button"', self.html)
+        self.assertIn("retryTaskButton.addEventListener", self.javascript)
+        self.assertIn("reconnectButton.addEventListener", self.javascript)
+        self.assertIn("newTaskButton.addEventListener", self.javascript)
+        self.assertIn("configureStatusActions", self.javascript)
+
+    def test_first_use_guide_is_short_dismissible_and_only_shown_once(self) -> None:
+        self.assertIn('id="first-use-guide"', self.html)
+        self.assertIn('id="dismiss-first-use"', self.html)
+        self.assertEqual(self.html.count("<li>粘贴单曲页面链接</li>"), 1)
+        self.assertIn('const firstUseStorageKey = "dldl.firstUseSeen"', self.javascript)
+        self.assertIn("window.localStorage.getItem(firstUseStorageKey)", self.javascript)
+        self.assertIn('window.localStorage.setItem(firstUseStorageKey, "true")', self.javascript)
+        self.assertIn("firstUseGuide.hidden = true", self.javascript)
 
     def test_download_hover_does_not_move_button(self) -> None:
         self.assertIn(".download-button:hover { background: var(--accent-strong); }", self.css)

@@ -4,9 +4,25 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .errors import ErrorCode, classify_error_message
+
 
 class DownloadError(RuntimeError):
-    pass
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: ErrorCode | str | None = None,
+        retryable: bool | None = None,
+        stage: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        inferred_code, inferred_retryable = classify_error_message(message, stage=stage)
+        try:
+            self.code = ErrorCode(code) if code is not None else inferred_code
+        except ValueError:
+            self.code = ErrorCode.INTERNAL_ERROR
+        self.retryable = inferred_retryable if retryable is None else retryable
 
 
 @dataclass(frozen=True)

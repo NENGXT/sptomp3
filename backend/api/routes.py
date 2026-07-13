@@ -10,7 +10,8 @@ from pydantic import BaseModel, Field
 from ..access import SUBMISSION_LIMITER, app_mode, client_key, invite_is_configured, invite_is_valid
 from ..download import AUTO_AUDIO_OPTION, normalize_audio_output_options
 from ..downloader import DownloadError, validate_music_track_url
-from ..jobs import JOBS, JobQueueFullError, cleanup_expired_artifacts, create_job, get_job_payload
+from ..errors import ErrorCode, error_payload
+from ..jobs import JOBS, JobQueueFullError, cancel_job, cleanup_expired_artifacts, create_job, get_job_payload
 from ..services.job_runner import run_download_job
 
 
@@ -46,7 +47,7 @@ async def get_config() -> dict:
 @router.post("/api/access")
 async def verify_access(x_dldl_invite: str | None = Header(default=None)) -> dict:
     if not invite_is_valid(x_dldl_invite):
-        return {"ok": False, "error": "邀请口令不正确。"}
+        return error_payload(ErrorCode.ACCESS_DENIED, message="邀请口令不正确。")
     return {"ok": True}
 
 
@@ -58,26 +59,29 @@ async def prepare_mp3(
     x_dldl_invite: str | None = Header(default=None),
 ) -> dict:
     if not invite_is_valid(x_dldl_invite):
-        return {"ok": False, "error": "需要正确的朋友测试邀请口令。"}
+        return error_payload(ErrorCode.ACCESS_DENIED, message="需要正确的朋友测试邀请口令。")
     cleanup_expired_artifacts(DOWNLOAD_DIR)
     try:
         track_url = validate_music_track_url(payload.track_url or payload.spotify_url or "")
+    except DownloadError as exc:
+        return error_payload(exc.code, retryable=exc.retryable)
+    try:
         audio_bitrate_kbps, audio_sample_rate_hz = normalize_audio_output_options(
             payload.audio_bitrate_kbps,
             payload.audio_sample_rate_hz,
         )
-    except DownloadError as exc:
-        return {"ok": False, "error": str(exc)}
+    except DownloadError:
+        return error_payload(ErrorCode.INVALID_REQUEST)
 
     if app_mode() == "shared":
         allowed, error = SUBMISSION_LIMITER.allow(client_key(request))
         if not allowed:
-            return {"ok": False, "error": error}
+            return error_payload(ErrorCode.RATE_LIMITED, message=error, retryable=True)
 
     try:
         job = create_job()
-    except JobQueueFullError as exc:
-        return {"ok": False, "error": str(exc)}
+    except JobQueueFullError:
+        return error_payload(ErrorCode.QUEUE_FULL, retryable=True)
     background_tasks.add_task(
         run_download_job,
         job.id,
@@ -96,13 +100,30 @@ async def get_job(job_id: str, x_dldl_job_token: str | None = Header(default=Non
     if raw_job is None or (
         app_mode() == "shared" and not hmac.compare_digest(raw_job.access_token, x_dldl_job_token or "")
     ):
-        return {"ok": False, "error": "没有找到这个任务，或者任务访问令牌不正确。"}
+        code = ErrorCode.JOB_NOT_FOUND if raw_job is None else ErrorCode.ACCESS_DENIED
+        return error_payload(code)
     job = get_job_payload(job_id)
     if app_mode() == "shared" and job and isinstance(job.get("result"), dict):
         result = dict(job["result"])
         result["download_method"] = "POST"
         job["result"] = result
     return {"ok": True, "job": job}
+
+
+@router.post("/api/jobs/{job_id}/cancel")
+async def cancel_download_job(
+    job_id: str,
+    x_dldl_job_token: str | None = Header(default=None),
+) -> dict:
+    job = JOBS.get(job_id)
+    if job is None:
+        return error_payload(ErrorCode.JOB_NOT_FOUND)
+    if app_mode() == "shared" and not hmac.compare_digest(job.access_token, x_dldl_job_token or ""):
+        return error_payload(ErrorCode.ACCESS_DENIED)
+    cancelled = await cancel_job(job_id, DOWNLOAD_DIR)
+    if cancelled is None:
+        return error_payload(ErrorCode.JOB_NOT_FOUND)
+    return {"ok": True, "job": get_job_payload(job_id)}
 
 
 @router.get("/downloads/{file_name}")
