@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import glob
 import json
+import re
 import shutil
 import subprocess
 import time
@@ -26,6 +27,10 @@ DEFAULT_AUDIO_BITRATE_KBPS = AUTO_AUDIO_OPTION
 DEFAULT_AUDIO_SAMPLE_RATE_HZ = AUTO_AUDIO_OPTION
 SUPPORTED_AUDIO_BITRATES_KBPS = {128, 192, 256, 320}
 SUPPORTED_AUDIO_SAMPLE_RATES_HZ = {44_100, 48_000}
+
+
+def output_job_tag(job_id: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9]+", "", job_id)
 
 
 def normalize_audio_output_options(bitrate_kbps: int, sample_rate_hz: int) -> tuple[int, int]:

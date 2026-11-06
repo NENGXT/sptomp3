@@ -51,9 +51,62 @@ class JobTests(unittest.TestCase):
             self.assertFalse(matching.exists())
             self.assertTrue(other.exists())
 
+    def test_cleanup_does_not_match_a_task_prefix_or_title(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            job_id = "abcdef12345600000000000000000000"
+            own = root / f"song-{job_id}.part"
+            others = [
+                root / "song-abcdef12345611111111111111111111.mp3",
+                root / f"song-{job_id}-otherjob.mp3",
+            ]
+            for path in [own, *others]:
+                path.write_bytes(b"test")
+            jobs.cleanup_job_outputs(root, job_id)
+            self.assertFalse(own.exists())
+            self.assertTrue(all(path.exists() for path in others))
+
 
 @unittest.skipIf(os.name == "nt", "process-group termination test is POSIX-specific")
 class WorkerTerminationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_termination_reaps_descendants_after_leader_exits(self) -> None:
+        child_code = (
+            "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            "print('ready', flush=True); time.sleep(60)"
+        )
+        parent_code = (
+            "import subprocess,sys; "
+            f"child=subprocess.Popen([sys.executable, '-c', {child_code!r}], "
+            "stdout=subprocess.PIPE); child.stdout.readline(); print(child.pid, flush=True)"
+        )
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", parent_code,
+            stdout=asyncio.subprocess.PIPE, start_new_session=True,
+        )
+        try:
+            stdout, _ = await asyncio.wait_for(process.communicate(), timeout=5)
+            child_pid = int(stdout.strip())
+            self.assertIsNotNone(process.returncode)
+            with patch("backend.jobs.WORKER_STOP_GRACE_SECONDS", 0.1):
+                await jobs.terminate_worker_process(process)
+            for _ in range(100):
+                probe = await asyncio.create_subprocess_exec(
+                    "ps", "-o", "stat=", "-p", str(child_pid),
+                    stdout=asyncio.subprocess.PIPE,
+                )
+                state, _ = await probe.communicate()
+                if not state.strip() or state.strip().startswith(b"Z"):
+                    break
+                await asyncio.sleep(0.01)
+            else:
+                self.fail("worker descendant is still running")
+        finally:
+            try:
+                os.killpg(process.pid, 9)
+            except ProcessLookupError:
+                pass
+            await process.wait()
+
     async def test_terminate_worker_process_stops_process_group(self) -> None:
         process = await asyncio.create_subprocess_exec(
             sys.executable,

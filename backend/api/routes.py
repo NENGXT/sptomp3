@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-import hmac
 from pathlib import Path
 
 from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-from ..access import SUBMISSION_LIMITER, app_mode, client_key, invite_is_configured, invite_is_valid
+from ..access import SUBMISSION_LIMITER, app_mode, client_key, invite_is_configured, invite_is_valid, token_matches
 from ..download import AUTO_AUDIO_OPTION, normalize_audio_output_options
 from ..downloader import DownloadError, validate_music_track_url
 from ..errors import ErrorCode, error_payload
@@ -98,16 +97,11 @@ async def prepare_mp3(
 async def get_job(job_id: str, x_dldl_job_token: str | None = Header(default=None)) -> dict:
     raw_job = JOBS.get(job_id)
     if raw_job is None or (
-        app_mode() == "shared" and not hmac.compare_digest(raw_job.access_token, x_dldl_job_token or "")
+        app_mode() == "shared" and not token_matches(raw_job.access_token, x_dldl_job_token)
     ):
         code = ErrorCode.JOB_NOT_FOUND if raw_job is None else ErrorCode.ACCESS_DENIED
         return error_payload(code)
-    job = get_job_payload(job_id)
-    if app_mode() == "shared" and job and isinstance(job.get("result"), dict):
-        result = dict(job["result"])
-        result["download_method"] = "POST"
-        job["result"] = result
-    return {"ok": True, "job": job}
+    return _public_job_response(job_id)
 
 
 @router.post("/api/jobs/{job_id}/cancel")
@@ -118,12 +112,20 @@ async def cancel_download_job(
     job = JOBS.get(job_id)
     if job is None:
         return error_payload(ErrorCode.JOB_NOT_FOUND)
-    if app_mode() == "shared" and not hmac.compare_digest(job.access_token, x_dldl_job_token or ""):
+    if app_mode() == "shared" and not token_matches(job.access_token, x_dldl_job_token):
         return error_payload(ErrorCode.ACCESS_DENIED)
-    cancelled = await cancel_job(job_id, DOWNLOAD_DIR)
-    if cancelled is None:
+    await cancel_job(job_id, DOWNLOAD_DIR)
+    return _public_job_response(job_id)
+
+
+def _public_job_response(job_id: str) -> dict:
+    job = get_job_payload(job_id)
+    if job is None:
         return error_payload(ErrorCode.JOB_NOT_FOUND)
-    return {"ok": True, "job": get_job_payload(job_id)}
+    result = job.get("result")
+    if app_mode() == "shared" and isinstance(result, dict):
+        job["result"] = {**result, "download_method": "POST"}
+    return {"ok": True, "job": job}
 
 
 @router.get("/downloads/{file_name}")
@@ -141,7 +143,8 @@ async def download_protected_file(file_name: str, payload: DownloadRequest) -> F
         expected_file = job.result.get("file_name") if job and isinstance(job.result, dict) else None
         if (
             job is None
-            or not hmac.compare_digest(job.access_token, payload.job_token)
+            or job.status != "done"
+            or not token_matches(job.access_token, payload.job_token)
             or expected_file != target.name
         ):
             raise HTTPException(status_code=404, detail="没有找到这个下载文件。")
@@ -150,6 +153,6 @@ async def download_protected_file(file_name: str, payload: DownloadRequest) -> F
 
 def _file_response(file_name: str) -> FileResponse:
     target = DOWNLOAD_DIR / Path(file_name).name
-    if target.suffix.lower() != ".mp3" or not target.exists() or not target.is_file():
+    if target.suffix.lower() != ".mp3" or target.is_symlink() or not target.is_file():
         raise HTTPException(status_code=404, detail="没有找到这个 MP3 文件。")
     return FileResponse(target, media_type="audio/mpeg", filename=target.name)

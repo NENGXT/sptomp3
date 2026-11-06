@@ -1,4 +1,6 @@
 import re
+import shutil
+import subprocess
 import unittest
 from collections import Counter
 from html.parser import HTMLParser
@@ -263,16 +265,6 @@ class FrontendContractTests(unittest.TestCase):
         self.assertIn('headers["X-DLDL-Job-Token"] = jobToken', self.javascript)
         self.assertIn("jobApiFetch(jobId, jobToken)", self.javascript)
 
-    def test_shared_download_uses_protected_post_while_personal_keeps_link(self) -> None:
-        self.assertIn('completedDownload?.method !== "POST"', self.javascript)
-        self.assertIn('method: "POST"', self.javascript)
-        self.assertIn("job_id: completedDownload.jobId", self.javascript)
-        self.assertIn("job_token: completedDownload.jobToken", self.javascript)
-        self.assertIn("const blob = await response.blob()", self.javascript)
-        self.assertIn("URL.createObjectURL(blob)", self.javascript)
-        self.assertIn("downloadLink.href = result.download_url", self.javascript)
-        self.assertIn('result.download_method === "POST"', self.javascript)
-
     def test_running_job_can_be_cancelled_once_with_protected_header(self) -> None:
         self.assertIn('id="cancel-task-button"', self.html)
         self.assertIn("if (isCancelling || !isRunning || !currentJobId)", self.javascript)
@@ -374,6 +366,158 @@ class FrontendContractTests(unittest.TestCase):
         self.assertIn("--glass-border:", self.css)
         self.assertIn("backdrop-filter: blur(26px)", self.css)
         self.assertIn("@supports not", self.css)
+
+    def test_collapsed_controls_are_not_keyboard_targets(self) -> None:
+        body = next(attrs for _, attrs in self.parser.elements if attrs.get("id") == "advanced-body")
+        self.assertIn("inert", body)
+        self.assertIn("advancedBody.inert = !open", self.javascript)
+
+    def test_async_task_races_in_javascript(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("Node.js is required for frontend behavior tests")
+        script = r'''
+const fs = require("node:fs");
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+const source = fs.readFileSync("frontend/app.js", "utf8");
+function extract(name) {
+  const start = source.search(new RegExp("(?:async )?function " + name + "\\("));
+  assert.notEqual(start, -1);
+  const end = source.indexOf("\n}\n", start);
+  return source.slice(start, end + 2);
+}
+function context() {
+  const state = {
+    isCancelling: false, isRunning: true, currentJobId: "old", currentJobToken: "test-token", taskRunId: 1,
+    cancelTaskButton: {disabled: false, textContent: "取消任务"},
+    readApiPayload: async r => r.data,
+    createApiError: () => new Error("invalid response"),
+    setUi: () => state.uiChanges++, statusDetail: {}, configureStatusActions: () => {},
+    uiChanges: 0, rendered: [], renderJobState: job => state.rendered.push(job.status),
+  };
+  vm.createContext(state);
+  vm.runInContext(extract("cancelActiveTask"), state);
+  return state;
+}
+(async () => {
+  const fixture = context();
+  function element() {
+    const attributes = new Map();
+    return {hidden: false, dataset: {}, classList: {add() {}, remove() {}},
+      setAttribute: (k, v) => attributes.set(k, v),
+      getAttribute: k => attributes.get(k),
+      removeAttribute(k) { attributes.delete(k); delete this[k]; }};
+  }
+  for (const name of ["resultTitle", "trackTitle", "sourceAudioSpec", "outputAudioSpec", "downloadLink",
+    "protectedDownloadButton", "resultExpiry", "cover", "resultPanel", "appCard"]) fixture[name] = element();
+  Object.assign(fixture, {
+    labelByStatus: {done: "完成"}, formatSourceAudioSpec: () => "", formatOutputAudioSpec: () => "",
+    renderHistory() {}, finishActiveTask() {fixture.taskRunId++; fixture.currentJobId = fixture.currentJobToken = null;},
+    setSubmitting() {fixture.isRunning = fixture.isCancelling = false;}, saved: [],
+    saveBlob: (blob, name) => fixture.saved.push([blob, name]),
+  });
+  vm.runInContext(["renderJobState", "renderResult", "downloadCompletedFile", "pollJob", "clearResultState"]
+    .map(extract).join("\n"), fixture);
+  const result = {title: "Fixture", file_name: "fixture.mp3", download_url: "/downloads/fixture.mp3"};
+  const done = {status: "done", result: {...result, download_method: "POST"}};
+  let finishPoll;
+  fixture.pollingRunId = fixture.pollTimer = null;
+  fixture.window = {clearTimeout() {}};
+  fixture.jobApiFetch = (id, token, action, options) => {
+    assert.equal(id, "old");
+    assert.equal(token, "test-token");
+    if (!action) return new Promise(resolve => finishPoll = resolve);
+    assert.equal(action, "cancel");
+    assert.equal(options.method, "POST");
+    return Promise.resolve({ok: true, data: {ok: true, job: done}});
+  };
+  const latePoll = fixture.pollJob("old", "test-token", 1);
+  await fixture.cancelActiveTask();
+  assert.equal(fixture.downloadLink.hidden, true, "shared must not expose native GET");
+  assert.equal(fixture.downloadLink.href, undefined);
+  assert.equal(fixture.protectedDownloadButton.hidden, false);
+  assert.equal(fixture.resultTitle.textContent, "Fixture");
+  const audio = {};
+  fixture.apiFetch = async (url, options) => {
+    assert.equal(url, result.download_url);
+    assert.equal(options.method, "POST");
+    assert.deepEqual(JSON.parse(options.body), {job_id: "old", job_token: "test-token"});
+    return {ok: true, blob: async () => audio};
+  };
+  await fixture.downloadCompletedFile({preventDefault() {}});
+  assert.deepEqual(fixture.saved, [[audio, "fixture.mp3"]]);
+  finishPoll({ok: true, data: {ok: true, job: {status: "done", result: {...result, title: "Stale"}}}});
+  await latePoll;
+  assert.equal(fixture.resultTitle.textContent, "Fixture", "late poll must not replace cancel result");
+  fixture.clearResultState();
+  fixture.renderResult(result, "personal", null);
+  assert.equal(fixture.downloadLink.hidden, false);
+  assert.equal(fixture.downloadLink.href, result.download_url);
+  assert.equal(fixture.downloadLink.download, result.file_name);
+  assert.equal(fixture.protectedDownloadButton.hidden, true);
+
+  const specs = {};
+  vm.createContext(specs);
+  vm.runInContext(extract("formatSampleRate") + "\n" + extract("formatOutputAudioSpec"), specs);
+  assert.equal(specs.formatOutputAudioSpec({}), "未提供输出规格");
+  assert.equal(specs.formatOutputAudioSpec({audio_bitrate_kbps: 320, audio_sample_rate_hz: 44100, audio_output_mode: "smart"}), "320 kbps · 44.1 kHz · 智能选择");
+  assert.equal(specs.formatOutputAudioSpec({audio_bitrate_kbps: "bad", audio_sample_rate_hz: -1}), "未提供输出规格");
+  const s = context();
+  let resolve, requests = 0;
+  s.jobApiFetch = () => { requests++; return new Promise(r => resolve = r); };
+  const first = s.cancelActiveTask();
+  await s.cancelActiveTask();
+  assert.equal(requests, 1, "double cancel must not send twice");
+  resolve({ok: true, data: {ok: true, job: {status: "done"}}});
+  await first;
+  assert.deepEqual(s.rendered, ["done"], "completed cancellation response must preserve success");
+
+  const stale = s.cancelActiveTask();
+  s.taskRunId++;
+  s.cancelTaskButton.textContent = "new task";
+  resolve({ok: true, data: {ok: true, job: {status: "cancelled"}}});
+  await stale;
+  assert.deepEqual(s.rendered, ["done"], "stale cancellation must not reset next task");
+  assert.equal(s.cancelTaskButton.textContent, "new task");
+
+  const invalid = context();
+  invalid.jobApiFetch = async () => ({ok: true, data: null});
+  await invalid.cancelActiveTask();
+  assert.equal(invalid.uiChanges, 1, "invalid response must expose failure");
+  assert.equal(invalid.rendered.length, 0);
+
+  const poll = {taskRunId: 2, pollingRunId: null, pollTimer: null, requests: 0,
+    window: {clearTimeout() {}}, jobApiFetch: async () => {poll.requests++;}};
+  vm.createContext(poll);
+  vm.runInContext(extract("pollJob"), poll);
+  await poll.pollJob("old", null, 1);
+  assert.equal(poll.requests, 0, "stale timer must not even send a request");
+  poll.pollingRunId = 2;
+  await poll.pollJob("current", null, 2);
+  assert.equal(poll.requests, 0, "reconnect must not duplicate active poll");
+
+  const download = {method: "POST", url: "/download", jobId: "old", jobToken: "test", fileName: "test.mp3"};
+  const d = {completedDownload: download, saved: 0,
+    downloadLink: {getAttribute: () => null, setAttribute() {}, removeAttribute() {}},
+    protectedDownloadButton: element(),
+    resultExpiry: {dataset: {}, textContent: ""}, saveBlob: () => d.saved++,
+    friendlyErrorMessage: () => "error", apiErrorMessage: () => "error"};
+  let release;
+  d.apiFetch = () => new Promise(r => release = r);
+  vm.createContext(d);
+  vm.runInContext(extract("downloadCompletedFile"), d);
+  const pending = d.downloadCompletedFile({preventDefault() {}});
+  d.completedDownload = null;
+  d.resultExpiry.textContent = "new result";
+  release({ok: true, blob: async () => ({})});
+  await pending;
+  assert.equal(d.saved, 0);
+  assert.equal(d.resultExpiry.textContent, "new result", "old download must not overwrite new page");
+})().catch(error => { console.error(error); process.exitCode = 1; });
+'''
+        result = subprocess.run([node, "-e", script], cwd=ROOT, capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":

@@ -26,6 +26,7 @@ from .download import (
     download_mp3_from_url,
     ensure_runtime_dependencies,
     normalize_audio_output_options,
+    output_job_tag,
 )
 from .errors import ErrorCode
 from .models import Candidate, DownloadError, DownloadResult, ProviderMatch, Selection, TrackMetadata
@@ -1802,7 +1803,7 @@ def build_output_name(metadata: TrackMetadata, fallback: str) -> str:
 
 
 def build_unique_base_name(metadata: TrackMetadata, fallback: str, output_id: str | None = None) -> str:
-    unique_id = re.sub(r"[^a-zA-Z0-9]+", "", output_id or "")[:12] or uuid.uuid4().hex[:12]
+    unique_id = output_job_tag(output_id or "") or uuid.uuid4().hex
     readable_name = safe_filename(build_output_name(metadata, fallback))[:100].rstrip()
     return f"{readable_name}-{unique_id}"
 

@@ -89,6 +89,14 @@ class StrictMatchingTests(unittest.TestCase):
         self.assertTrue(first.endswith("-jobone"))
         self.assertLessEqual(len(first), 113)
 
+    def test_output_names_preserve_full_task_identity(self) -> None:
+        first_id = "abcdef12345600000000000000000000"
+        second_id = "abcdef12345611111111111111111111"
+        first = build_unique_base_name(self.metadata, "fallback", first_id)
+        second = build_unique_base_name(self.metadata, "fallback", second_id)
+        self.assertNotEqual(first, second)
+        self.assertTrue(first.endswith(f"-{first_id}"))
+
     def test_rejects_other_track_from_same_album(self) -> None:
         candidate = Candidate(
             title="Together Forever",
@@ -1151,7 +1159,7 @@ class StrictMatchingTests(unittest.TestCase):
             provider_matches=(
                 {
                     "provider": "authorized",
-                    "page_url": "https://authorized.example/track?token=secret&v=public-id",
+                    "page_url": "https://user:secret@authorized.example/track?token=secret&v=public-id",
                     "audio_url": "https://private.example/audio.flac?token=secret",
                     "reason": "failed at /Users/private/providers.json?token=secret",
                     "download_allowed": True,

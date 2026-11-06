@@ -14,7 +14,7 @@
         }
       } catch (_) {}
     </script>
-    <link rel="stylesheet" href="/styles.css?v=stability-cleanup-33" />
+    <link rel="stylesheet" href="/styles.css?v=interaction-polish-34" />
   </head>
   <body>
     <canvas id="ambient-noise" aria-hidden="true"></canvas>
@@ -101,7 +101,7 @@
                 <small>通常不需要填写</small>
                 <button id="advanced-toggle" class="advanced-toggle" type="button" aria-expanded="false" aria-controls="advanced-body" aria-label="展开高级选项">+</button>
               </div>
-              <div id="advanced-body" class="advanced-body" aria-hidden="true">
+              <div id="advanced-body" class="advanced-body" aria-hidden="true" inert>
                 <div class="advanced-body-inner">
                   <label class="field-label" for="search-query">手动补充歌名和歌手</label>
                   <input id="search-query" name="search-query" type="text" maxlength="300" aria-describedby="search-query-hint" placeholder="例如：Plastic Love 竹内まりや" />
@@ -220,10 +220,14 @@
         </div>
 
         <div class="result-actions">
-          <a id="download-link" class="download-button">
+          <a id="download-link" class="download-button" hidden>
             <span>下载文件</span>
             <strong>MP3 ↓</strong>
           </a>
+          <button id="protected-download-button" class="download-button" type="button" hidden>
+            <span>下载文件</span>
+            <strong>MP3 ↓</strong>
+          </button>
           <button id="new-task-button" class="new-task-button" type="button">再处理一首 ↺</button>
           <p class="result-expiry">本地文件最多保留 24 小时，请及时下载。</p>
         </div>
@@ -235,6 +239,6 @@
         </footer>
       </article>
     </main>
-    <script src="/app.js?v=stability-cleanup-33"></script>
+    <script src="/app.js?v=protected-download-35"></script>
   </body>
 </html>

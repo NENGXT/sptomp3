@@ -24,12 +24,18 @@ def invite_is_configured() -> bool:
     return bool(os.environ.get("DLDL_INVITE_CODE", "").strip())
 
 
+def token_matches(expected: str, supplied: str | None) -> bool:
+    return bool(expected and supplied) and hmac.compare_digest(
+        expected.encode("utf-8"), (supplied or "").encode("utf-8")
+    )
+
+
 def invite_is_valid(value: str | None) -> bool:
     if app_mode() != SHARED_MODE:
         return True
     expected = os.environ.get("DLDL_INVITE_CODE", "").strip()
     supplied = (value or "").strip()
-    return bool(expected and supplied and hmac.compare_digest(expected, supplied))
+    return token_matches(expected, supplied)
 
 
 def client_key(request: Request) -> str:

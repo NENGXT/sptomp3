@@ -62,6 +62,35 @@ class ErrorClassificationTests(unittest.TestCase):
 
 
 class RetryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_filesystem_error_is_not_retried(self) -> None:
+        operation = AsyncMock(side_effect=PermissionError("private path"))
+        with self.assertRaises(PermissionError):
+            await _run_with_retries(Job(id="disk-error"), "downloading", operation)
+        self.assertEqual(operation.await_count, 1)
+
+    async def test_cancelled_operation_cannot_return_a_result(self) -> None:
+        job = Job(id="late-result")
+
+        async def operation() -> str:
+            job.cancel_requested = True
+            return "late result"
+
+        with self.assertRaises(DownloadError) as raised:
+            await _run_with_retries(job, "metadata", operation)
+        self.assertEqual(raised.exception.code, ErrorCode.CANCELLED)
+
+    async def test_cancelled_connection_failure_does_not_schedule_retry(self) -> None:
+        job = Job(id="late-error")
+
+        async def operation() -> None:
+            job.cancel_requested = True
+            raise ConnectionError("connection closed")
+
+        with self.assertRaises(DownloadError) as raised:
+            await _run_with_retries(job, "metadata", operation)
+        self.assertEqual(raised.exception.code, ErrorCode.CANCELLED)
+        self.assertEqual(job.history, [])
+
     async def test_spotify_connection_error_is_marked_retryable(self) -> None:
         request = httpx.Request("GET", "https://open.spotify.com/api/token")
         with patch(
@@ -169,8 +198,69 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
         finally:
             JOBS.pop(job.id, None)
 
+    async def test_final_download_failure_cleans_only_its_outputs(self) -> None:
+        job = Job(id="failedjob")
+        JOBS[job.id] = job
+        cache = MagicMock()
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            own = root / "song-failedjob.part"
+            other = root / "song-otherjob.mp3"
+            other.write_bytes(b"complete")
+
+            async def fail_download(*args, **kwargs):
+                own.write_bytes(b"partial")
+                raise DownloadError("conversion failed", code=ErrorCode.CONVERSION_FAILED)
+
+            try:
+                with patch("backend.services.job_runner.run_download_worker", side_effect=fail_download):
+                    await run_download_job(job.id, "https://example.com/song", None, 0, 0, root, cache)
+                self.assertEqual(job.status, "error")
+                self.assertFalse(own.exists())
+                self.assertTrue(other.exists())
+                self.assertIsNone(job.result)
+            finally:
+                JOBS.pop(job.id, None)
+
 
 class CancellationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_late_metadata_does_not_restart_cancelled_job(self) -> None:
+        job = Job(id="late-metadata")
+        JOBS[job.id] = job
+        entered = asyncio.Event()
+        released = asyncio.Event()
+
+        async def fetch(*args):
+            entered.set()
+            await released.wait()
+            return MagicMock()
+
+        cache = MagicMock()
+        cache.get.return_value = None
+        with (
+            TemporaryDirectory() as temp_dir,
+            patch("backend.services.job_runner.fetch_track_metadata", side_effect=fetch),
+            patch("backend.services.job_runner.run_download_worker", new=AsyncMock()) as worker,
+        ):
+            runner = asyncio.create_task(run_download_job(
+                job.id, "https://example.com/track", None, 0, 0, Path(temp_dir), cache,
+            ))
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                await cancel_job(job.id, Path(temp_dir))
+                cancelled_history = list(job.history)
+                released.set()
+                await asyncio.wait_for(runner, 2)
+                self.assertEqual(job.status, "cancelled")
+                self.assertEqual(job.history, cancelled_history)
+                worker.assert_not_awaited()
+                cache.put.assert_not_called()
+            finally:
+                released.set()
+                if not runner.done():
+                    runner.cancel()
+                await asyncio.gather(runner, return_exceptions=True)
+
     async def asyncSetUp(self) -> None:
         self.previous_jobs = dict(JOBS)
         JOBS.clear()
@@ -196,6 +286,11 @@ class CancellationTests(unittest.IsolatedAsyncioTestCase):
                 start_new_session=True,
             )
             ACTIVE_WORKERS[job.id] = process
+            other_process = await asyncio.create_subprocess_exec(
+                sys.executable, "-c", "import time; time.sleep(60)",
+                start_new_session=True,
+            )
+            ACTIVE_WORKERS["otherjob999"] = other_process
             own_files = [
                 output_dir / "song-abc123job.part",
                 output_dir / "song-abc123job.tmp",
@@ -213,6 +308,8 @@ class CancellationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(job.code, ErrorCode.CANCELLED.value)
             self.assertIsNotNone(process.returncode)
             self.assertNotIn(job.id, ACTIVE_WORKERS)
+            self.assertIsNone(other_process.returncode)
+            self.assertIs(ACTIVE_WORKERS["otherjob999"], other_process)
             self.assertTrue(all(not path.exists() for path in own_files))
             self.assertTrue(other_file.exists())
 

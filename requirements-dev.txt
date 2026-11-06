@@ -1,0 +1,2 @@
+# Test-only dependency. Install after requirements.txt when running the suite.
+pytest==9.1.1

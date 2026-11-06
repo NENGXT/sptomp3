@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
-from .download import AUTO_AUDIO_OPTION
+from .download import AUTO_AUDIO_OPTION, output_job_tag
 from .errors import ErrorCode, public_error_message
 from .models import DownloadError, DownloadResult, TrackMetadata
 
@@ -92,7 +92,7 @@ def public_source_url(value: str) -> str:
                 if key in PUBLIC_SOURCE_QUERY_KEYS
             ]
         )
-        return urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", query, ""))
+        return urlunparse((parsed.scheme, parsed.netloc.rsplit("@", 1)[-1], parsed.path, "", query, ""))
     if parsed.scheme == "file" or Path(value).expanduser().is_absolute():
         return "local://authorized-audio"
     return value
@@ -202,6 +202,10 @@ async def run_download_worker(
             code=ErrorCode.SOURCE_UNAVAILABLE,
             retryable=False,
         ) from exc
+    except asyncio.CancelledError:
+        await terminate_worker_process(process)
+        cleanup_job_outputs(output_dir, job_id)
+        raise
     finally:
         if ACTIVE_WORKERS.get(job_id) is process:
             ACTIVE_WORKERS.pop(job_id, None)
@@ -259,13 +263,33 @@ def parse_worker_result(stdout: str) -> dict[str, Any]:
 
 
 async def terminate_worker_process(process: asyncio.subprocess.Process) -> None:
+    # The session leader can exit before ffmpeg/yt-dlp descendants do.
+    # On POSIX, terminate the whole group even when the leader has exited.
+    if os.name != "nt":
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            await process.wait()
+            return
+        deadline = asyncio.get_running_loop().time() + WORKER_STOP_GRACE_SECONDS
+        while asyncio.get_running_loop().time() < deadline:
+            try:
+                os.killpg(process.pid, 0)
+            except ProcessLookupError:
+                break
+            await asyncio.sleep(0.05)
+        else:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        await process.wait()
+        return
+
     if process.returncode is not None:
         return
     try:
-        if os.name != "nt":
-            os.killpg(process.pid, signal.SIGTERM)
-        else:
-            process.terminate()
+        process.terminate()
     except ProcessLookupError:
         return
 
@@ -276,21 +300,18 @@ async def terminate_worker_process(process: asyncio.subprocess.Process) -> None:
         pass
 
     try:
-        if os.name != "nt":
-            os.killpg(process.pid, signal.SIGKILL)
-        else:
-            process.kill()
+        process.kill()
     except ProcessLookupError:
         return
     await process.wait()
 
 
 def cleanup_job_outputs(output_dir: Path, job_id: str) -> None:
-    job_tag = "".join(character for character in job_id if character.isalnum())[:12]
+    job_tag = output_job_tag(job_id)
     if not job_tag or not output_dir.exists():
         return
     for path in output_dir.iterdir():
-        if not path.is_file() or f"-{job_tag}" not in path.name:
+        if not path.is_file() or f"-{job_tag}." not in path.name:
             continue
         try:
             path.unlink()

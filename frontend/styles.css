@@ -913,6 +913,7 @@ footer p { max-width: 74ch; margin: 0; text-align: left; line-height: 1.65; }
 @media (pointer: coarse) {
   .theme-switcher button { min-width: 42px; min-height: 44px; }
   .url-control input, .url-control button { min-height: 44px; }
+  .url-control input, .advanced-body input, .audio-option select, .access-panel input { font-size: 16px; }
 }
 
 @keyframes pulse { 50% { opacity: .25; } }
