@@ -271,18 +271,25 @@ async def terminate_worker_process(process: asyncio.subprocess.Process) -> None:
         except ProcessLookupError:
             await process.wait()
             return
-        deadline = asyncio.get_running_loop().time() + WORKER_STOP_GRACE_SECONDS
-        while asyncio.get_running_loop().time() < deadline:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + WORKER_STOP_GRACE_SECONDS
+        while True:
             try:
                 os.killpg(process.pid, 0)
             except ProcessLookupError:
                 break
+            except PermissionError:
+                # macOS can briefly report EPERM while the last group member exits.
+                if sys.platform != "darwin" or loop.time() >= deadline:
+                    raise
+            else:
+                if loop.time() >= deadline:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    break
             await asyncio.sleep(0.05)
-        else:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
         await process.wait()
         return
 

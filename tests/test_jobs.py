@@ -2,13 +2,14 @@ import asyncio
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import unittest
 import wave
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from backend import jobs
 from backend.models import TrackMetadata
@@ -69,6 +70,26 @@ class JobTests(unittest.TestCase):
 
 @unittest.skipIf(os.name == "nt", "process-group termination test is POSIX-specific")
 class WorkerTerminationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_macos_rechecks_transient_permission_error_while_group_exits(self) -> None:
+        process = AsyncMock(pid=12345)
+        with (
+            patch.object(sys, "platform", "darwin"),
+            patch("os.killpg", side_effect=[None, PermissionError(), ProcessLookupError()]) as signal_group,
+        ):
+            await jobs.terminate_worker_process(process)
+        self.assertEqual([call.args[1] for call in signal_group.call_args_list], [signal.SIGTERM, 0, 0])
+        process.wait.assert_awaited_once()
+
+    async def test_macos_persistent_group_permission_error_is_reported(self) -> None:
+        with (
+            patch.object(sys, "platform", "darwin"),
+            patch.object(jobs, "WORKER_STOP_GRACE_SECONDS", 0.01),
+            patch("os.killpg", side_effect=[None, PermissionError(), PermissionError()]) as signal_group,
+            self.assertRaises(PermissionError),
+        ):
+            await jobs.terminate_worker_process(AsyncMock(pid=12345))
+        self.assertEqual([call.args[1] for call in signal_group.call_args_list], [signal.SIGTERM, 0, 0])
+
     async def test_termination_reaps_descendants_after_leader_exits(self) -> None:
         child_code = (
             "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
