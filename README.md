@@ -54,6 +54,7 @@ downloads/     下载结果，不提交到 GitHub
 运行测试：
 
 ```bash
+python -m pip install -r requirements-dev.txt
 python -m unittest discover -s tests
 ```
 

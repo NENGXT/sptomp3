@@ -224,7 +224,7 @@ def download_mp3_from_url(
 
     if not file_path.exists():
         matches = sorted(
-            output_dir.glob(f"{glob.escape(base_name)}*.mp3"),
+            output_dir.glob(f"{glob.escape(base_name)}.*.mp3"),
             key=lambda item: item.stat().st_mtime,
             reverse=True,
         )
@@ -533,7 +533,7 @@ def cover_suffix_from_content_type(content_type: str | None) -> str:
 
 
 def remove_partial_outputs(output_dir: Path, base_name: str) -> None:
-    for path in output_dir.glob(f"{glob.escape(base_name)}*"):
+    for path in output_dir.glob(f"{glob.escape(base_name)}.*"):
         if path.suffix.lower() not in {".mp3", ".m4a", ".webm", ".part", ".tmp"}:
             continue
         try:

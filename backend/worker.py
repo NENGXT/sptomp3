@@ -14,7 +14,8 @@ from .models import DownloadError, TrackMetadata
 
 
 def emit_result(payload: dict[str, Any]) -> None:
-    print(WORKER_RESULT_PREFIX + json.dumps(payload, ensure_ascii=False), flush=True)
+    # A failed yt-dlp download can leave a progress line without a newline.
+    print("\n" + WORKER_RESULT_PREFIX + json.dumps(payload, ensure_ascii=False), flush=True)
 
 
 async def run() -> int:

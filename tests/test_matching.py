@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from backend import jobs as app_jobs
 from backend.download import cover_suffix_from_content_type, remove_partial_outputs, resolve_local_audio_path
@@ -29,6 +30,7 @@ from backend.downloader import (
     provider_match_is_strict_match,
     require_strict_best_candidate,
     select_authorized_provider_candidate,
+    select_best_youtube_music_candidate,
     spotify_track_id_to_gid,
     validate_music_track_url,
 )
@@ -421,6 +423,48 @@ class StrictMatchingTests(unittest.TestCase):
             metadata_source="spotify",
         )
         self.assertTrue(candidate_is_strict_match(metadata, candidate))
+
+    def test_refinement_timeout_only_preserves_strict_audio_matches(self) -> None:
+        import requests
+
+        song = {
+            "resultType": "song", "title": self.metadata.title,
+            "artists": [{"name": self.metadata.artist}],
+            "duration_seconds": self.metadata.duration_seconds,
+            "videoId": "matched", "videoType": "MUSIC_VIDEO_TYPE_ATV",
+        }
+        with patch("backend.downloader.make_ytmusic") as make:
+            search = make.return_value.search
+            search.side_effect = [[song], requests.Timeout("timeout")]
+            with self.assertLogs("backend.downloader", level="WARNING"):
+                selected = select_best_youtube_music_candidate(self.metadata, "first query")
+            self.assertEqual(selected.url, "https://music.youtube.com/watch?v=matched")
+            search.side_effect = [[dict(song, videoType="MUSIC_VIDEO_TYPE_OMV")], requests.Timeout("timeout")]
+            with self.assertRaisesRegex(DownloadError, "timeout"):
+                select_best_youtube_music_candidate(self.metadata, "first query")
+
+    def test_youtube_music_skips_only_after_a_strict_maximum(self) -> None:
+        exact = {
+            "resultType": "song",
+            "title": self.metadata.title,
+            "artists": [{"name": self.metadata.artist}],
+            "album": {"name": self.metadata.album},
+            "duration_seconds": self.metadata.duration_seconds,
+            "videoId": "exact",
+            "videoType": "MUSIC_VIDEO_TYPE_ATV",
+        }
+        for first, expected_calls in (
+            (exact, 1),
+            (dict(exact, videoId="video", videoType="MUSIC_VIDEO_TYPE_OMV"), 2),
+            (dict(exact, videoId="other", album={"name": "Compilation"}), 2),
+            (dict(exact, videoId="remix", title=self.metadata.title + " (Remix)"), 2),
+        ):
+            with self.subTest(first=first["videoId"]), patch("backend.downloader.make_ytmusic") as make:
+                search = make.return_value.search
+                search.side_effect = [[first], [exact]]
+                selected = select_best_youtube_music_candidate(self.metadata, "first query")
+                self.assertEqual(selected.url, "https://music.youtube.com/watch?v=exact")
+                self.assertEqual(search.call_count, expected_calls)
 
     def test_youtube_music_search_queries_include_album_fallback(self) -> None:
         metadata = TrackMetadata(

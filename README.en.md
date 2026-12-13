@@ -54,6 +54,7 @@ downloads/     Downloaded files; not committed to GitHub
 Run the tests:
 
 ```bash
+python -m pip install -r requirements-dev.txt
 python -m unittest discover -s tests
 ```
 

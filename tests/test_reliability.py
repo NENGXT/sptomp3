@@ -1,5 +1,7 @@
 import asyncio
+import io
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -20,11 +22,27 @@ from backend.downloader import fetch_spotify_direct_metadata
 from backend.errors import ErrorCode, classify_error_message, public_error_message
 from backend.jobs import ACTIVE_WORKERS, JOBS, Job, JobQueueFullError, cancel_job
 from backend.main import app
-from backend.models import DownloadError
+from backend.models import DownloadError, TrackMetadata
+from backend.services.audio_validation import probe_downloaded_audio
 from backend.services.job_runner import _run_with_retries, run_download_job
+from backend.storage.identity_cache import TrackIdentityCache
 
 
 class DownloadReliabilityTests(unittest.TestCase):
+    def test_missing_output_does_not_select_another_job_with_the_same_prefix(self) -> None:
+        with TemporaryDirectory() as temp_dir, patch("backend.download.YoutubeDL") as ydl:
+            root = Path(temp_dir)
+            other = root / "Artist - Track-transfer2.mp3"
+            other.write_bytes(b"other job")
+            ydl.return_value.__enter__.return_value.extract_info.return_value = {"title": "Track"}
+            with self.assertRaisesRegex(DownloadError, "没有找到 MP3 文件"):
+                download_mp3_from_url(
+                    "https://example.com/track", output_dir=root, base_name="Artist - Track-transfer",
+                    display_title="Track", artist="Artist", album=None, duration_seconds=8,
+                    thumbnail_url=None, isrc=None, metadata_source="local_test", match_score=None,
+                )
+            self.assertEqual(other.read_bytes(), b"other job")
+
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg and ffprobe are required")
     def test_http_download_preserves_output_path_and_applies_sample_rate(self) -> None:
         class QuietHandler(SimpleHTTPRequestHandler):
@@ -91,6 +109,110 @@ class DownloadReliabilityTests(unittest.TestCase):
                 ["ffmpeg", "-v", "error", "-xerror", "-i", str(output), "-f", "null", "-"],
                 check=True, capture_output=True, timeout=30,
             )
+
+
+@unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg and ffprobe are required")
+class InterruptedTransferTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.output = root / "downloads"
+        self.output.mkdir()
+        self.other = self.output / "Artist - Track-transfer2.mp3"
+        self.other.write_bytes(b"other job")
+        self.job = Job(id="transfer")
+        self.enterContext(patch.dict(JOBS, {self.job.id: self.job}))
+        self.hold_open = False
+        self.recover = False
+        self.resume_requests = 0
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as audio:
+            audio.setnchannels(1)
+            audio.setsampwidth(2)
+            audio.setframerate(44_100)
+            audio.writeframes(b"\x00\x00" * 44_100 * 8)
+        self.wav = buffer.getvalue()
+        server = await asyncio.start_server(self.serve_audio, "127.0.0.1", 0)
+        await self.enterAsyncContext(server)
+        port = server.sockets[0].getsockname()[1]
+        track = {"title": "Track", "artist": "Artist", "duration_seconds": 8}
+        manifest = root / "providers.json"
+        manifest.write_text(json.dumps([{
+            **track, "download_authorized": True, "audio_url": f"http://127.0.0.1:{port}/test.wav",
+        }]), encoding="utf-8")
+        self.enterContext(patch.dict(os.environ, {"SPTOMP3_AUTHORIZED_PROVIDER_MANIFEST": str(manifest)}))
+        self.url = "https://open.spotify.com/track/test"
+        self.cache = TrackIdentityCache(root / "cache.sqlite3")
+        self.cache.put(self.url, TrackMetadata(
+            **track, album=None, isrc=None, thumbnail_url=None, spotify_url=self.url, metadata_source="spotify",
+        ))
+
+    async def serve_audio(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            headers = await reader.readuntil(b"\r\n\r\n")
+            # Truncate the initial transfer and yt-dlp's Range retry. Only the next worker gets a full WAV.
+            complete = self.recover and self.resume_requests > 0
+            if b"\r\nrange: bytes=" in headers.lower():
+                self.resume_requests += 1
+            writer.write(b"HTTP/1.0 200 OK\r\nContent-Type: audio/wav\r\n")
+            writer.write(f"Content-Length: {len(self.wav)}\r\n\r\n".encode())
+            writer.write(self.wav if complete else self.wav[:512 * 1024])
+            await writer.drain()
+            if self.hold_open:
+                await reader.read()
+        except ConnectionError:
+            # The metadata probes and cancelled worker can close their sockets early.
+            pass
+        finally:
+            writer.close()
+
+    async def run_transfer(self) -> None:
+        await asyncio.wait_for(
+            run_download_job(self.job.id, self.url, None, 128, 44_100, self.output, self.cache), 30,
+        )
+        self.assertNotIn(self.job.id, ACTIVE_WORKERS)
+        self.assertEqual(self.other.read_bytes(), b"other job")
+
+    async def test_disconnect_then_new_worker_succeeds(self) -> None:
+        self.recover = True
+        await self.run_transfer()
+        self.assertEqual(self.resume_requests, 1)
+        self.assertEqual(self.job.status, "done")
+        self.assertTrue(any("2 / 3" in step for step in self.job.history))
+        output = self.output / self.job.result["file_name"]
+        self.assertEqual(set(self.output.iterdir()), {self.other, output})
+        profile = probe_downloaded_audio(output)
+        self.assertEqual(profile["codec"], "mp3")
+        self.assertEqual(profile["duration_seconds"], 8)
+
+    async def test_repeated_disconnects_leave_no_partial_files(self) -> None:
+        await self.run_transfer()
+        self.assertEqual(self.resume_requests, 3)
+        self.assertEqual(self.job.status, "error")
+        self.assertEqual(self.job.code, ErrorCode.SOURCE_UNAVAILABLE.value)
+        self.assertIsNone(self.job.result)
+        self.assertEqual(list(self.output.iterdir()), [self.other])
+
+    async def test_cancel_while_bytes_are_on_disk(self) -> None:
+        self.hold_open = True
+        transfer = asyncio.create_task(self.run_transfer())
+        try:
+            async with asyncio.timeout(15):
+                while not any(p.stat().st_size for p in self.output.glob("*.part")):
+                    if transfer.done():
+                        await transfer
+                        self.fail("Transfer ended before writing a partial file")
+                    await asyncio.sleep(0.02)
+            worker = ACTIVE_WORKERS[self.job.id]
+            await cancel_job(self.job.id, self.output)
+            await transfer
+            self.assertIsNotNone(worker.returncode)
+            self.assertEqual(self.job.status, "cancelled")
+            self.assertIsNone(self.job.result)
+            self.assertEqual(list(self.output.iterdir()), [self.other])
+        finally:
+            if not transfer.done():
+                transfer.cancel()
+                await asyncio.gather(transfer, return_exceptions=True)
 
 
 class ErrorClassificationTests(unittest.TestCase):

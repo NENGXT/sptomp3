@@ -54,6 +54,7 @@ downloads/     ダウンロード結果。GitHub には登録しない
 テストを実行します。
 
 ```bash
+python -m pip install -r requirements-dev.txt
 python -m unittest discover -s tests
 ```
 

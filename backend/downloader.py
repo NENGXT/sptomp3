@@ -6,6 +6,7 @@ import functools
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import time
@@ -48,6 +49,11 @@ HTTP_METADATA_TIMEOUT = 8
 HTTP_FALLBACK_TIMEOUT = 4
 YTMUSIC_SEARCH_TIMEOUT = 4
 YTDLP_SEARCH_TIMEOUT = 4
+EXACT_TITLE_SCORE = 500
+ARTIST_SCORE = 260
+ALBUM_SCORE = 80
+CLOSE_DURATION_SCORE = 180
+MAX_STRUCTURED_SCORE = EXACT_TITLE_SCORE + ARTIST_SCORE + ALBUM_SCORE + CLOSE_DURATION_SCORE
 SPOTIFY_TOKEN_CACHE_SECONDS = 30 * 60
 _SPOTIFY_TOKEN_CACHE: tuple[str, float] | None = None
 SPOTDL_FORBIDDEN_WORDS = (
@@ -120,10 +126,7 @@ async def fetch_track_metadata(track_url: str) -> TrackMetadata:
     if youtube_metadata is not None:
         return youtube_metadata
 
-    try:
-        songlink_metadata = await fetch_songlink_metadata(track_url)
-    except (httpx.HTTPError, ValueError):
-        songlink_metadata = None
+    songlink_metadata = await fetch_songlink_metadata(track_url)
     if songlink_metadata is not None:
         return songlink_metadata
 
@@ -149,14 +152,11 @@ async def fetch_spotify_metadata(spotify_url: str) -> TrackMetadata:
             "为避免下载到名字相同但内容错误的音频，本次不会继续下载。"
         )
 
-    try:
-        songlink_metadata = await fetch_songlink_metadata(spotify_url)
-    except (httpx.HTTPError, ValueError):
-        songlink_metadata = None
-    if songlink_metadata is not None and songlink_metadata.isrc:
-        # Backfill: direct call may have missed ISRC / cover / duration
-        return _merge_metadata(spotify_metadata, songlink_metadata)
+    # Only request cross-platform metadata when Spotify lacks a required field.
+    if spotify_metadata.title and spotify_metadata.artist and spotify_metadata.duration_seconds:
+        return spotify_metadata
 
+    songlink_metadata = await fetch_songlink_metadata(spotify_url)
     if songlink_metadata is not None:
         return _merge_metadata(spotify_metadata, songlink_metadata)
     return spotify_metadata
@@ -408,13 +408,37 @@ def spotify_track_id_to_gid(track_id: str) -> str:
 
 
 async def fetch_songlink_metadata(spotify_url: str) -> TrackMetadata | None:
+    try:
+        return await _resolve_songlink_metadata(spotify_url)
+    except httpx.HTTPError as exc:
+        raise DownloadError(
+            "song.link 或 Deezer 元数据服务连接失败。", code=ErrorCode.METADATA_FAILED, retryable=True,
+        ) from exc
+    except ValueError as exc:
+        raise DownloadError("song.link 或 Deezer 元数据响应格式错误。", code=ErrorCode.METADATA_FAILED) from exc
+
+
+async def _resolve_songlink_metadata(spotify_url: str) -> TrackMetadata | None:
     endpoint = "https://api.song.link/v1-alpha.1/links"
     headers = {"user-agent": "Mozilla/5.0"}
     async with httpx.AsyncClient(timeout=HTTP_FALLBACK_TIMEOUT, follow_redirects=True, headers=headers) as client:
         response = await client.get(endpoint, params={"url": spotify_url, "userCountry": "US"})
+        try:
+            data = response.json()
+        except ValueError:
+            if response.status_code < 400:
+                raise
+            data = None
         if response.status_code >= 400:
+            deprecated = isinstance(data, dict) and data.get("code") == "PUBLIC_API_ACCESS_DEPRECATED"
+            detail = " PUBLIC_API_ACCESS_DEPRECATED" if deprecated else ""
+            raise DownloadError(
+                f"song.link 元数据请求失败：HTTP {response.status_code}{detail}",
+                code=ErrorCode.METADATA_FAILED,
+                retryable=response.status_code == 429 or response.status_code >= 500,
+            )
+        if not isinstance(data, dict):
             return None
-        data: dict[str, Any] = response.json()
 
         entity_id = str(data.get("entityUniqueId") or "")
         entities = data.get("entitiesByUniqueId")
@@ -468,7 +492,7 @@ async def fetch_deezer_track(client: httpx.AsyncClient, deezer_id: str) -> dict[
     if response.status_code >= 400:
         return None
     data: dict[str, Any] = response.json()
-    if data.get("error"):
+    if not isinstance(data, dict) or data.get("error"):
         return None
     return data
 
@@ -934,6 +958,14 @@ def select_best_youtube_music_candidate(metadata: TrackMetadata, query: str) -> 
     for search_query in build_youtube_music_search_queries(metadata, query):
         try:
             results = ytmusic_search_with_retries(ytmusic, search_query, filter="songs", limit=10)
+        except (requests.Timeout, requests.ConnectionError) as exc:
+            # A failed refinement must not discard an earlier strict match.
+            if not any(candidate_is_strict_match(metadata, item) for item in candidates):
+                raise DownloadError(f"搜索失败：{exc}") from exc
+            logging.getLogger(__name__).warning(
+                "YouTube Music 补充搜索连接失败 (%s)，保留已通过严格校验的候选。", type(exc).__name__
+            )
+            break
         except Exception as exc:
             raise DownloadError(f"搜索失败：{exc}") from exc
 
@@ -950,18 +982,20 @@ def select_best_youtube_music_candidate(metadata: TrackMetadata, query: str) -> 
             duration = _optional_int(item.get("duration_seconds"))
             video_type = _optional_text(item.get("videoType"))
             score = score_structured_candidate(metadata, title, artist, album, duration)
-            candidates.append(
-                Candidate(
-                    title=title,
-                    url=f"https://music.youtube.com/watch?v={video_id}",
-                    duration_seconds=duration,
-                    score=score,
-                    artist=artist,
-                    album=album,
-                    source="youtube_music",
-                    video_type=video_type,
-                )
+            candidate = Candidate(
+                title=title,
+                url=f"https://music.youtube.com/watch?v={video_id}",
+                duration_seconds=duration,
+                score=score,
+                artist=artist,
+                album=album,
+                source="youtube_music",
+                video_type=video_type,
             )
+            # max() keeps the first tie, so no later query can improve this choice.
+            if score == MAX_STRUCTURED_SCORE and candidate_is_strict_match(metadata, candidate):
+                return candidate
+            candidates.append(candidate)
 
     return require_strict_best_candidate(metadata, candidates, "YouTube Music")
 
@@ -1749,20 +1783,20 @@ def score_structured_candidate(
 ) -> int:
     score = 0
     if normalize_title_for_match(metadata.title) == normalize_title_for_match(title):
-        score += 500
+        score += EXACT_TITLE_SCORE
     elif title_matches(metadata.title, title):
         score += 320
 
     if metadata.artist and artist and artist_matches(metadata.artist, artist):
-        score += 260
+        score += ARTIST_SCORE
 
     if metadata.album and album and loose_text_matches(metadata.album, album):
-        score += 80
+        score += ALBUM_SCORE
 
     if metadata.duration_seconds and duration_seconds:
         diff = abs(metadata.duration_seconds - duration_seconds)
         if diff <= 2:
-            score += 180
+            score += CLOSE_DURATION_SCORE
         elif diff <= 5:
             score += 120
 
