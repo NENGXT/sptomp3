@@ -164,7 +164,7 @@ def download_mp3_from_url(
             audio_sample_rate_hz=audio_sample_rate_hz,
         )
 
-    output_template = str(output_dir / f"{base_name}.%(ext)s")
+    output_template = str(output_dir / base_name).replace("%", "%%") + ".%(ext)s"
     file_path = output_dir / f"{base_name}.mp3"
     started_at = time.monotonic()
 
@@ -207,7 +207,7 @@ def download_mp3_from_url(
             }
         ],
         "postprocessor_args": {
-            "ExtractAudio+ffmpeg_o": ["-ar", str(output_sample_rate)],
+            "extractaudio+ffmpeg_o": ["-ar", str(output_sample_rate)],
         },
     }
 

@@ -1,19 +1,96 @@
 import asyncio
+import json
+import shutil
+import subprocess
 import sys
 import unittest
+import wave
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Thread
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from fastapi.testclient import TestClient
 import httpx
 
+from backend.download import download_mp3_from_url
 from backend.downloader import fetch_spotify_direct_metadata
 from backend.errors import ErrorCode, classify_error_message, public_error_message
 from backend.jobs import ACTIVE_WORKERS, JOBS, Job, JobQueueFullError, cancel_job
 from backend.main import app
 from backend.models import DownloadError
 from backend.services.job_runner import _run_with_retries, run_download_job
+
+
+class DownloadReliabilityTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg and ffprobe are required")
+    def test_http_download_preserves_output_path_and_applies_sample_rate(self) -> None:
+        class QuietHandler(SimpleHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            source = root / "source.wav"
+            with wave.open(str(source), "wb") as audio:
+                audio.setnchannels(1)
+                audio.setsampwidth(2)
+                audio.setframerate(8_000)
+                audio.writeframes(b"\x00\x00" * 8_000)
+
+            output_dir = root / "output-%(id)s"
+            output_dir.mkdir()
+            title = "100%% Pure"
+            base_name = f"Exact Artist - {title}-job123"
+            with ThreadingHTTPServer(("127.0.0.1", 0), partial(QuietHandler, directory=root)) as server:
+                thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+                thread.start()
+                try:
+                    result = download_mp3_from_url(
+                        f"http://127.0.0.1:{server.server_port}/source.wav",
+                        output_dir=output_dir,
+                        base_name=base_name,
+                        display_title=title,
+                        artist="Exact Artist",
+                        album="Local Test",
+                        duration_seconds=1,
+                        thumbnail_url=None,
+                        isrc=None,
+                        metadata_source="local_test",
+                        match_score=None,
+                        audio_bitrate_kbps=128,
+                        audio_sample_rate_hz=48_000,
+                    )
+                finally:
+                    server.shutdown()
+                    thread.join()
+
+            output = output_dir / f"{base_name}.mp3"
+            self.assertEqual(result.file_path, output)
+            self.assertEqual(set(root.iterdir()), {source, output_dir})
+            self.assertEqual(list(output_dir.iterdir()), [output])
+            probe = subprocess.run(
+                [
+                    "ffprobe", "-v", "error", "-show_entries",
+                    "stream=codec_name,sample_rate,bit_rate,channels,duration:format_tags=title,artist,album",
+                    "-of", "json", str(output),
+                ],
+                check=True, capture_output=True, text=True, timeout=30,
+            )
+            info = json.loads(probe.stdout)
+            stream, = info["streams"]
+            self.assertEqual(stream["codec_name"], "mp3")
+            self.assertEqual(int(stream["sample_rate"]), 48_000)
+            self.assertEqual(int(stream["bit_rate"]), 128_000)
+            self.assertEqual(stream["channels"], 1)
+            self.assertAlmostEqual(float(stream["duration"]), 1, delta=0.1)
+            self.assertEqual(info["format"]["tags"], {"title": title, "artist": "Exact Artist", "album": "Local Test"})
+            subprocess.run(
+                ["ffmpeg", "-v", "error", "-xerror", "-i", str(output), "-f", "null", "-"],
+                check=True, capture_output=True, timeout=30,
+            )
 
 
 class ErrorClassificationTests(unittest.TestCase):
