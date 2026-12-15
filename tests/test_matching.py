@@ -1,6 +1,7 @@
 import unittest
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -27,12 +28,15 @@ from backend.downloader import (
     netease_candidate_is_match,
     netease_search_data_to_candidates,
     provider_match_is_relevant,
+    provider_match_from_manifest_item,
     provider_match_is_strict_match,
     require_strict_best_candidate,
     select_authorized_provider_candidate,
     select_best_youtube_music_candidate,
+    spotdl_like_strict_candidates,
     spotify_track_id_to_gid,
     validate_music_track_url,
+    ytmusic_items_to_candidates,
 )
 
 
@@ -743,6 +747,28 @@ class StrictMatchingTests(unittest.TestCase):
         queries = build_spotdl_like_search_queries(metadata, "Slow It Down Jay Montana official audio")
         self.assertEqual(queries, ["TESTISRC123", "Jay Montana, FattMack, TopOppGen - Slow It Down (feat. TopOppGen)"])
 
+    def test_search_counts_are_not_artist_names(self) -> None:
+        for count in ("511.463\xa0Wiedergaben", "128\xa0Wiedergaben", "1.2M views"):
+            with self.subTest(count=count):
+                item = {
+                    "resultType": "song", "videoId": "fixture", "title": self.metadata.title,
+                    "artists": [{"name": self.metadata.artist, "id": "verified"}, {"name": count, "id": None}],
+                    "duration_seconds": self.metadata.duration_seconds,
+                }
+                candidates = ytmusic_items_to_candidates(self.metadata, [item], "songs")
+                self.assertEqual(candidates[0].artist, self.metadata.artist)
+                self.assertEqual(spotdl_like_strict_candidates(self.metadata, candidates), candidates)
+
+    def test_song_title_and_duration_cannot_supply_missing_artist_evidence(self) -> None:
+        for artist in ("Different Performer", "511.463\xa0Wiedergaben"):
+            with self.subTest(artist=artist):
+                item = {
+                    "resultType": "song", "videoId": "fixture", "title": self.metadata.title,
+                    "artists": [{"name": artist, "id": None}], "duration_seconds": self.metadata.duration_seconds,
+                }
+                candidates = ytmusic_items_to_candidates(self.metadata, [item], "songs")
+                self.assertFalse(spotdl_like_strict_candidates(self.metadata, candidates))
+
     def test_rejects_classical_artist_order_when_duration_is_not_close(self) -> None:
         candidate = Candidate(
             title="Elgar: Cello Concerto in E Minor, Op. 85: I. Adagio - Moderato",
@@ -834,6 +860,16 @@ class StrictMatchingTests(unittest.TestCase):
         )
 
         self.assertTrue(candidate_is_strict_match(metadata, candidate))
+
+    def test_soundcloud_cannot_use_the_title_to_override_an_unrelated_uploader(self) -> None:
+        metadata = TrackMetadata("Sneaky Snitch", "Kevin MacLeod", "Album", 137, None, None, "link", "spotify")
+        for uploader in ("Unrelated Uploader", "Kevin MacLeod Fans", None, "Kevin MacLeod"):
+            candidate = Candidate(
+                title="Kevin MacLeod ~ Sneaky Snitch", artist=uploader, duration_seconds=136, score=800,
+                url="https://soundcloud.com/example/song", source="soundcloud",
+            )
+            with self.subTest(uploader=uploader):
+                self.assertEqual(candidate_is_strict_match(metadata, candidate), uploader == metadata.artist)
 
     def test_rejects_soundcloud_sped_up_hidden_in_url(self) -> None:
         candidate = Candidate(
@@ -1008,6 +1044,29 @@ class StrictMatchingTests(unittest.TestCase):
         self.assertEqual(selection.candidate.source, "provider_qobuz")
         self.assertEqual(selection.candidate.url, match.audio_url)
         self.assertTrue(selection.isrc_verified)
+
+        mp3 = replace(match, audio_url="https://authorized.example/audio.mp3")
+        flac = replace(match, audio_url="https://authorized.example/audio.FLAC?version=1")
+        selection = select_authorized_provider_candidate(self.metadata, (mp3, flac))
+        self.assertEqual(selection.candidate.url, flac.audio_url)
+        for rejected in (
+            replace(flac, download_allowed=False),
+            replace(flac, preview_seconds=30),
+            replace(flac, isrc="GBXXX2600001"),
+            replace(flac, title=match.title + " (Remix)", isrc=None),
+            replace(flac, score=mp3.score - 1),
+        ):
+            with self.subTest(rejected=rejected):
+                chosen = select_authorized_provider_candidate(self.metadata, (rejected, mp3))
+                self.assertEqual(chosen.candidate.url, mp3.audio_url)
+
+    def test_manifest_requires_explicit_boolean_authorization(self) -> None:
+        for value in (False, "false", "true", 1, None, True):
+            with self.subTest(value=value):
+                match = provider_match_from_manifest_item({
+                    "title": self.metadata.title, "download_authorized": value, "download_allowed": True,
+                }, self.metadata)
+                self.assertEqual(match.download_allowed, value is True)
 
     def test_authorized_provider_manifest_requires_download_permission(self) -> None:
         match = ProviderMatch(

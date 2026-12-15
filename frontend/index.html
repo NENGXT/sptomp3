@@ -14,7 +14,7 @@
         }
       } catch (_) {}
     </script>
-    <link rel="stylesheet" href="/styles.css?v=interaction-polish-34" />
+    <link rel="stylesheet" href="/styles.css?v=audio-output-37" />
   </head>
   <body>
     <canvas id="ambient-noise" aria-hidden="true"></canvas>
@@ -61,7 +61,7 @@
             </div>
             <ul>
               <li>粘贴单曲页面链接</li>
-              <li>核对后生成 MP3</li>
+              <li>Spotify 优先保存原音质</li>
               <li>只处理已获授权的内容</li>
             </ul>
             <button id="dismiss-first-use" type="button" aria-label="关闭首次使用说明">×</button>
@@ -107,8 +107,16 @@
                   <input id="search-query" name="search-query" type="text" maxlength="300" aria-describedby="search-query-hint" placeholder="例如：Plastic Love 竹内まりや" />
                   <p id="search-query-hint" class="field-hint">只有自动匹配失败时才使用，它会帮助系统重新搜索候选歌曲。</p>
                   <div class="audio-option-grid" aria-label="音频输出选项">
+                    <label class="audio-option" for="audio-format">
+                      <span>输出格式</span>
+                      <select id="audio-format" name="audio-format" aria-describedby="audio-note">
+                        <option value="mp3" selected>MP3</option>
+                        <option value="original">原始音轨（自动选择）</option>
+                        <option value="native">仅原生 320 MP3 或无损</option>
+                      </select>
+                    </label>
                     <label class="audio-option" for="audio-bitrate">
-                      <span>音质</span>
+                      <span>MP3 码率</span>
                       <select id="audio-bitrate" name="audio-bitrate">
                         <option value="0" selected>智能最高（推荐）</option>
                         <option value="320">320 kbps</option>
@@ -126,7 +134,7 @@
                       </select>
                     </label>
                   </div>
-                  <p class="option-preview-note">智能模式会先读取最终音源规格；也可以手动选择较小的 MP3 文件。</p>
+                  <p id="audio-note" class="option-preview-note" aria-live="polite">智能最高会先读取最终音源规格。默认保留已有 MP3，其他格式转为 320 kbps。转码无法恢复音源已丢失的细节。</p>
                 </div>
               </div>
             </div>
@@ -181,7 +189,7 @@
             id="progressbar"
             class="meter"
             role="progressbar"
-            aria-label="MP3 处理进度"
+            aria-label="音频处理进度"
             aria-valuemin="0"
             aria-valuemax="100"
             aria-valuenow="0"
@@ -192,7 +200,7 @@
           <ol id="stage-list" class="stage-list">
             <li data-stage="metadata"><span>1</span><div><strong>识别歌曲</strong><small>读取原始链接信息</small></div></li>
             <li data-stage="downloading"><span>2</span><div><strong>核对音源</strong><small>确认歌名、歌手与时长</small></div></li>
-            <li data-stage="done"><span>3</span><div><strong>生成文件</strong><small>写入封面并输出 MP3</small></div></li>
+            <li data-stage="done"><span>3</span><div><strong>生成文件</strong><small>保存并校验音频</small></div></li>
           </ol>
 
           <details id="history-details" class="history-details">
@@ -215,8 +223,12 @@
           <p id="track-title" class="track-title"></p>
           <dl class="audio-specs" aria-label="音频规格">
             <div><dt>源音频</dt><dd id="source-audio-spec">未报告</dd></div>
-            <div><dt>输出 MP3</dt><dd id="output-audio-spec">未报告</dd></div>
+            <div><dt id="output-format">输出 MP3</dt><dd id="output-audio-spec">未报告</dd></div>
           </dl>
+          <p class="source-details" hidden>
+            <a id="source-provider" target="_blank" rel="noopener noreferrer"></a>
+            <span id="source-quality"></span>
+          </p>
         </div>
 
         <div class="result-actions">
@@ -239,6 +251,6 @@
         </footer>
       </article>
     </main>
-    <script src="/app.js?v=protected-download-35"></script>
+    <script src="/app.js?v=audio-output-37"></script>
   </body>
 </html>

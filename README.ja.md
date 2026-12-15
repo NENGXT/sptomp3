@@ -2,7 +2,7 @@
 
 [简体中文](README.md) | [English](README.en.md) | [日本語](README.ja.md)
 
-SPtoMP3 は、1 曲の音楽リンクから MP3 を作成するローカルツールです。曲名、アーティスト、再生時間を照合し、できる限り同じ録音バージョンを見つけて、カバー画像と曲情報を含む MP3 を生成します。
+SPtoMP3 は、曲名、アーティスト、バージョン、再生時間、取得できる録音コード（ISRC）を照合するローカルの単曲ダウンロードツールです。Spotify のリンクでは元の音質を優先します。MP3 への変換も選べます。
 
 > このプロジェクトは開発初期段階です。音楽プラットフォームの変更により、照合やダウンロードが動作しなくなる場合があります。
 
@@ -16,7 +16,7 @@ SPtoMP3 は、1 曲の音楽リンクから MP3 を作成するローカルツ�
 
 ## インストール
 
-Python 3、`ffmpeg`、インターネット接続が必要です。
+Python 3、`ffmpeg`、`ffprobe`、インターネット接続が必要です。
 
 ```bash
 python3 -m venv .venv
@@ -28,6 +28,7 @@ pip install -r requirements.txt
 
 ```bash
 ffmpeg -version
+ffprobe -version
 ```
 
 ## 使い方
@@ -39,6 +40,19 @@ macOS では `Start-DLDL.command` をダブルクリックし、開いたペー�
 ```bash
 python -m backend.cli "音楽リンク"
 ```
+
+## 音質と出力形式
+
+- **Spotify の単曲リンク**では 320 kbps の MP3 またはロスレス音源を優先します。見つからない場合は、照合できた音源の実測ビットレートを比較し、高いものを優先して再圧縮せずに保存します。画面には配布元、コーデック、ビットレートを表示します。AAC や Opus などではタグやコンテナが変わる場合があります。複数の候補を一時的にダウンロードすると、時間と通信量が増えます。コーデックが違う場合はビットレートだけで音質を判断できません。
+- **高音質の音源だけを保存する場合**は `--native` を指定します。44.1 または 48 kHz の MP3 は全フレームが 320 kbps であることを確認します。FLAC、ALAC、リニア PCM は 16 ビット以上、44.1 kHz 以上が対象です。元のファイルをそのままコピーし、SHA-256 と全編のデコードで検証します。ファイルの仕様だけで制作時の圧縮履歴は判断できません。
+- **MP3 が必要な場合**は `--mp3` を指定します。他のサービスでは MP3 が標準です。ビットレートを上げても失われた情報は復元できません。他のサービスでも `--original` で音声の再圧縮を避けられます。
+
+### 音源
+
+Spotify の情報で録音を特定し、許可されたファイルを確認した後、曲名やアーティスト名で [Audius](https://help.audius.co/product/editing-your-release)、[Wikimedia Commons](https://commons.wikimedia.org/)、[Incompetech](https://incompetech.com/music/royalty-free/licenses/)、[Scott Buckley](https://www.scottbuckley.com.au/library/) の公開音源を検索します。個人モードでは [Free To Use](https://freetouse.com/api) の無料曲も対象です。Spotify の単曲リンクでは、NetEase Music の無料ダウンロード権限、アルバム名、全アーティスト名、曲名、再生時間も照合します。試聴権限やカタログの音質表示だけでは対象になりません。[Free To Use の利用条件](https://freetouse.com/license) など、各配布元の許諾条件とクレジット表記を確認してください。市販の曲では高音質音源が公開されていない場合があります。
+
+- **個人ライブラリ**は `SPTOMP3_AUTHORIZED_AUDIO_DIR` で指定したフォルダとサブフォルダだけを対象とし、共有モードとシンボリックリンクは除外します。利用許可のあるファイルの名前に曲名または ISRC を含め、曲名とアーティストのタグを設定してください。再生時間も照合します。ファイルに ISRC がない場合、曲名、アーティスト、アルバムの一致が必要です。
+- **利用許可のある音源**は、環境変数 `SPTOMP3_AUTHORIZED_PROVIDER_MANIFEST` でローカルの JSON ファイルを指定して登録できます。`tracks` 配列の各項目に `title`、`artist`、`duration_seconds`、`file_path` または `audio_url` を記入し、`download_authorized` を真偽値の `true` に設定します。`album` と `isrc` は任意です。照合結果が同じローカル音源ではロスレスを優先します。HTTP 直リンクの上限は 1 曲 1 GiB です。転送が途中で切れた場合は制限時間内に一度だけ最初から再試行します。
 
 ## ディレクトリ構成
 

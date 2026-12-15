@@ -511,15 +511,18 @@ summary::-webkit-details-marker { display: none; }
 
 .audio-option-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: minmax(0, .8fr) repeat(2, minmax(0, 1fr));
   gap: 10px;
   margin-top: 16px;
 }
 
-.audio-option { display: grid; gap: 6px; }
+.audio-option { display: grid; gap: 6px; min-width: 0; }
+.audio-option-grid.is-original .audio-option:first-child { grid-column: 1 / -1; }
+.audio-option-grid.is-original .audio-option:not(:first-child) { display: none; }
 .audio-option > span { color: var(--muted); font-size: 10px; }
 .audio-option select {
   width: 100%;
+  min-width: 0;
   min-height: 42px;
   padding: 0 12px;
   border: 1px solid var(--line);
@@ -530,7 +533,8 @@ summary::-webkit-details-marker { display: none; }
   font: 650 11px/1.4 var(--mono);
 }
 .audio-option select:focus-visible { border-color: var(--accent); }
-.option-preview-note { margin: 8px 0 0; color: var(--soft); font: 9px/1.45 var(--mono); }
+.audio-option select:disabled { opacity: .55; }
+.option-preview-note { margin: 8px 0 0; color: var(--soft); font: 11px/1.55 var(--sans); }
 
 .prepare-action-band {
   display: flex;
@@ -848,11 +852,18 @@ summary::-webkit-details-marker { display: none; }
   display: grid;
   gap: 5px;
   margin: 14px 0 0;
-  font: 9px/1.45 var(--mono);
+  font: 11px/1.5 var(--sans);
 }
 .audio-specs div { display: grid; grid-template-columns: 58px minmax(0, 1fr); gap: 8px; }
 .audio-specs dt { color: var(--soft); }
 .audio-specs dd { min-width: 0; margin: 0; overflow-wrap: anywhere; color: var(--muted); }
+.source-details {
+  margin: 8px 0 0;
+  color: var(--muted);
+  font: 11px/1.5 var(--sans);
+  overflow-wrap: anywhere;
+}
+.source-details a { margin-right: 6px; color: var(--ink); text-underline-offset: 3px; }
 
 .result-actions {
   grid-column: 1 / -1;
@@ -951,6 +962,7 @@ footer p { max-width: 74ch; margin: 0; text-align: left; line-height: 1.65; }
   .stage-list li { padding: 8px 10px; }
   .result-panel { padding: 27px 20px 30px; grid-template-columns: 88px minmax(0,1fr); gap: 16px; }
   .result-main h2 { font-size: 16px; }
+  .audio-specs div { grid-template-columns: 1fr; gap: 1px; }
   .result-actions { display: flex; flex-direction: column; align-items: center; margin-top: 22px; }
   .download-button, .new-task-button { width: min(100%, 260px); }
   .audio-option-grid { grid-template-columns: 1fr; }

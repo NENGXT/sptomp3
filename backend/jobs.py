@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import signal
 import secrets
 import sys
@@ -11,9 +12,9 @@ import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
 
-from .download import AUTO_AUDIO_OPTION, output_job_tag
+from .download import AUDIO_MEDIA_TYPES, AUTO_AUDIO_OPTION, is_generated_audio_file, output_job_tag
 from .errors import ErrorCode, public_error_message
 from .models import DownloadError, DownloadResult, TrackMetadata
 
@@ -89,11 +90,17 @@ def public_source_url(value: str) -> str:
             [
                 (key, item_value)
                 for key, item_value in parse_qsl(parsed.query, keep_blank_values=True)
-                if key in PUBLIC_SOURCE_QUERY_KEYS
+                if key in PUBLIC_SOURCE_QUERY_KEYS or (
+                    parsed.hostname == "incompetech.com" and parsed.path == "/music/royalty-free/index.html"
+                    and key == "isrc" and re.fullmatch(r"[A-Z]{2}[A-Z0-9]{3}\d{7}", item_value)
+                ) or (
+                    parsed.hostname == "music.163.com" and parsed.path == "/song"
+                    and key == "id" and re.fullmatch(r"[0-9]{1,20}", item_value)
+                )
             ]
         )
         return urlunparse((parsed.scheme, parsed.netloc.rsplit("@", 1)[-1], parsed.path, "", query, ""))
-    if parsed.scheme == "file" or Path(value).expanduser().is_absolute():
+    if value and (parsed.scheme in {"", "file"} or Path(value).expanduser().is_absolute()):
         return "local://authorized-audio"
     return value
 
@@ -124,7 +131,7 @@ def download_result_to_payload(result: DownloadResult) -> dict[str, Any]:
         "source_title": result.source_title,
         "source_url": public_source_url(result.source_url),
         "file_name": result.file_name,
-        "download_url": f"/downloads/{result.file_name}",
+        "download_url": f"/downloads/{quote(result.file_name, safe='')}",
         "thumbnail_url": result.thumbnail_url,
         "match_score": result.match_score,
         "isrc": result.isrc,
@@ -138,10 +145,14 @@ def download_result_to_payload(result: DownloadResult) -> dict[str, Any]:
         "audio_bitrate_kbps": result.audio_bitrate_kbps,
         "audio_sample_rate_hz": result.audio_sample_rate_hz,
         "audio_output_mode": result.audio_output_mode,
+        "audio_output_format": result.file_path.suffix[1:].lower(),
         "source_audio_codec": result.source_audio_codec,
         "source_audio_format": result.source_audio_format,
         "source_audio_bitrate_kbps": result.source_audio_bitrate_kbps,
         "source_audio_sample_rate_hz": result.source_audio_sample_rate_hz,
+        "source_audio_channels": result.source_audio_channels,
+        "source_audio_bit_depth": result.source_audio_bit_depth,
+        "quality_search_incomplete": result.quality_search_incomplete,
         "isrc_verified": result.isrc_verified,
         "preview_only": result.preview_only,
         "preview_seconds": result.preview_seconds,
@@ -157,6 +168,8 @@ async def run_download_worker(
     timeout_seconds: int = DOWNLOAD_JOB_TIMEOUT_SECONDS,
     audio_bitrate_kbps: int = AUTO_AUDIO_OPTION,
     audio_sample_rate_hz: int = AUTO_AUDIO_OPTION,
+    keep_original: bool = False,
+    quality_mode: str = "standard",
 ) -> dict[str, Any]:
     job = JOBS.get(job_id)
     if job is not None and job.cancel_requested:
@@ -169,6 +182,8 @@ async def run_download_worker(
             "job_id": job_id,
             "audio_bitrate_kbps": audio_bitrate_kbps,
             "audio_sample_rate_hz": audio_sample_rate_hz,
+            "keep_original": keep_original,
+            "quality_mode": quality_mode,
         },
         ensure_ascii=False,
     ).encode("utf-8")
@@ -317,8 +332,14 @@ def cleanup_job_outputs(output_dir: Path, job_id: str) -> None:
     job_tag = output_job_tag(job_id)
     if not job_tag or not output_dir.exists():
         return
+    staging = tuple(f".{kind}-{job_tag}." for kind in ("source", "encode", "cover"))
+    endings = tuple(f"-{job_tag}{suffix}" for suffix in (
+        *AUDIO_MEDIA_TYPES, ".part", ".tmp", ".cover.jpg", ".cover.png", ".cover.webp", ".tags.txt",
+    ))
     for path in output_dir.iterdir():
-        if not path.is_file() or f"-{job_tag}." not in path.name:
+        if not (path.name.startswith(staging) or path.name.endswith(endings)):
+            continue
+        if not path.is_file() or path.is_symlink():
             continue
         try:
             path.unlink()
@@ -344,9 +365,13 @@ def cleanup_expired_artifacts(download_dir: Path, now: float | None = None) -> N
     if not download_dir.exists():
         return
     for path in download_dir.iterdir():
-        if not path.is_file() or path.name == ".DS_Store":
+        if not path.is_file() or path.is_symlink():
             continue
-        if path.suffix.lower() not in {".mp3", ".m4a", ".webm", ".part", ".tmp"}:
+        if not (
+            path.suffix.lower() in {".mp3", ".part", ".tmp"}
+            or is_generated_audio_file(path)
+            or re.match(r"^\.(source|cover|encode)-[0-9a-f]{32}\.[0-9a-f]{32}\.", path.name)
+        ):
             continue
         try:
             if current - path.stat().st_mtime > DOWNLOAD_RETENTION_SECONDS:

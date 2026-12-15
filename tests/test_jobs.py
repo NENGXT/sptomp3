@@ -60,12 +60,28 @@ class JobTests(unittest.TestCase):
             others = [
                 root / "song-abcdef12345611111111111111111111.mp3",
                 root / f"song-{job_id}-otherjob.mp3",
+                root / f"song-{job_id}.remix-{'b' * 32}.flac",
+                root / f"song-{job_id}.notes.txt",
+                root / f"song-{job_id}.edition-otherjob.mp3",
             ]
             for path in [own, *others]:
                 path.write_bytes(b"test")
             jobs.cleanup_job_outputs(root, job_id)
             self.assertFalse(own.exists())
             self.assertTrue(all(path.exists() for path in others))
+
+    def test_expiry_handles_original_formats_and_preserves_unrelated_files(self) -> None:
+        root = Path(self.enterContext(TemporaryDirectory()))
+        tag = "a" * 32
+        outputs = [root / f"Song-{tag}.{ext}" for ext in ("webm", "m4a", "opus", "flac", "wav", "ogg", "aiff")]
+        outputs.append(root / f".cover-{tag}.{'b' * 32}.jpg")
+        originals = [root / "master.flac", root / "private.wav", root / "recording.m4a"]
+        for path in outputs + originals:
+            path.write_bytes(b"fixture")
+            os.utime(path, (1, 1))
+        with patch.object(jobs, "LAST_CLEANUP_AT", 0):
+            jobs.cleanup_expired_artifacts(root, now=jobs.DOWNLOAD_RETENTION_SECONDS + 2)
+        self.assertEqual(set(root.iterdir()), set(originals))
 
 
 @unittest.skipIf(os.name == "nt", "process-group termination test is POSIX-specific")
@@ -265,8 +281,19 @@ class WorkerIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["audio_output_mode"], "smart")
             self.assertEqual(result["source_audio_bitrate_kbps"], 128)
             self.assertEqual(result["source_audio_sample_rate_hz"], 8_000)
-            self.assertEqual(result["audio_bitrate_kbps"], 128)
+            self.assertEqual(result["audio_bitrate_kbps"], 320)
             self.assertEqual(result["audio_sample_rate_hz"], 44_100)
+
+            with patch.dict(os.environ, {"SPTOMP3_AUTHORIZED_PROVIDER_MANIFEST": str(manifest)}):
+                original = await jobs.run_download_worker(
+                    metadata, root, None, "original123", timeout_seconds=30, keep_original=True,
+                )
+            self.assertEqual(original["audio_output_mode"], "original")
+            self.assertEqual(original["audio_output_format"], "wav")
+            self.assertEqual(original["audio_sample_rate_hz"], 8_000)
+            self.assertEqual(original["source_audio_channels"], 1)
+            self.assertEqual(original["source_audio_bit_depth"], 16)
+            self.assertTrue((root / original["file_name"]).is_file())
 
 
 if __name__ == "__main__":

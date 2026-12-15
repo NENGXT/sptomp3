@@ -6,8 +6,9 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from backend.access import SubmissionLimiter, token_matches
-from backend.jobs import JOBS, create_job, get_job_payload
+from backend.jobs import JOBS, create_job, download_result_to_payload, get_job_payload, public_source_url
 from backend.main import app
+from backend.models import DownloadResult
 
 
 class SharedAccessTests(unittest.TestCase):
@@ -28,6 +29,39 @@ class SharedAccessTests(unittest.TestCase):
         self.assertFalse(config["invite_required"])
         self.assertFalse(config["invite_configured"])
         self.assertTrue(access["ok"])
+
+    def test_public_music_credit_keeps_only_a_valid_catalog_id(self) -> None:
+        page = "https://incompetech.com/music/royalty-free/index.html"
+        clean = page + "?isrc=USUAN1100772"
+        self.assertEqual(public_source_url(clean + "&private=hidden"), clean)
+        self.assertEqual(public_source_url(page + "?isrc=private"), page)
+        netease = "https://music.163.com/song"
+        self.assertEqual(public_source_url(netease + "?id=123&secret=private"), netease + "?id=123")
+        self.assertEqual(public_source_url(netease + "?id=private"), netease)
+        self.assertEqual(public_source_url("https://example.org/song?id=123"), "https://example.org/song")
+        self.assertEqual(public_source_url("music/item.flac"), "local://authorized-audio")
+
+    def test_spotify_defaults_to_automatic_original_and_keeps_explicit_settings(self) -> None:
+        link = "https://open.spotify.com/intl-ja/track/1234567890123456789012"
+        with TemporaryDirectory() as tmp, patch("backend.api.routes.DOWNLOAD_DIR", Path(tmp)), \
+             patch.dict("os.environ", {"DLDL_MODE": "personal"}), patch("backend.api.routes.run_download_job") as run:
+            for data, mode, original in (
+                ({"track_url": link}, "auto", True),
+                ({"spotify_url": link, "quality_mode": "strict"}, "strict", True),
+                ({"track_url": link, "quality_mode": "standard"}, "standard", False),
+                ({"track_url": link, "audio_bitrate_kbps": 128}, "standard", False),
+                ({"track_url": "https://music.youtube.com/watch?v=test"}, "standard", False),
+            ):
+                with self.subTest(data=data):
+                    JOBS.clear()
+                    response = self.client.post("/api/prepare", json=data).json()
+                    self.assertTrue(response["ok"])
+                    self.assertEqual(run.call_args.kwargs["quality_mode"], mode)
+                    self.assertEqual(run.call_args.kwargs["keep_original"], original)
+            invalid = self.client.post("/api/prepare", json={
+                "track_url": link, "quality_mode": "auto", "audio_bitrate_kbps": 320,
+            }).json()
+            self.assertEqual(invalid["code"], "INVALID_REQUEST")
 
     def test_shared_mode_requires_correct_invite(self) -> None:
         environment = {"DLDL_MODE": "shared", "DLDL_INVITE_CODE": "friend-code"}
@@ -60,6 +94,27 @@ class SharedAccessTests(unittest.TestCase):
         self.assertNotIn("access_token", get_job_payload(job.id))
         self.assertNotIn(job.access_token, correct["job"]["result"]["download_url"])
         self.assertEqual(correct["job"]["result"]["download_method"], "POST")
+
+    def test_download_link_preserves_hash_and_literal_percent_in_title(self) -> None:
+        root = Path(self.enterContext(TemporaryDirectory()))
+        target = root / "曲名 #1 100%.mp3"
+        target.write_bytes(b"audio")
+        result = DownloadResult(
+            title="曲名 #1 100%", artist=None, album=None, duration_seconds=None,
+            source_title="Song", source_url="https://example.com/song",
+            file_name=target.name, file_path=target, thumbnail_url=None,
+        )
+        job = create_job()
+        job.result = download_result_to_payload(result)
+        job.set_status("done", "ready")
+        url = job.result["download_url"]
+        self.assertTrue(url.endswith("%231%20100%25.mp3"))
+        with patch("backend.api.routes.DOWNLOAD_DIR", root):
+            with patch.dict("os.environ", {"DLDL_MODE": "personal"}):
+                self.assertEqual(self.client.get(url).content, b"audio")
+            with patch.dict("os.environ", {"DLDL_MODE": "shared"}):
+                response = self.client.post(url, json={"job_id": job.id, "job_token": job.access_token})
+                self.assertEqual(response.content, b"audio")
 
     def test_download_requires_matching_job_token_and_filename(self) -> None:
         with TemporaryDirectory() as temp_dir:
@@ -183,6 +238,36 @@ class SharedAccessTests(unittest.TestCase):
             ):
                 response = self.client.get("/downloads/link.mp3")
             self.assertEqual(response.status_code, 404)
+
+    def test_original_files_follow_personal_and_shared_download_rules(self) -> None:
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch("backend.api.routes.DOWNLOAD_DIR", root))
+        for extension, mime in (("flac", "audio/flac"), ("m4a", "audio/mp4"), ("webm", "audio/webm")):
+            with self.subTest(extension=extension):
+                job = create_job()
+                name = f"Song-{job.id}.{extension}"
+                (root / name).write_bytes(b"audio")
+                url = f"/downloads/{name}"
+                job.result = {"file_name": name, "download_url": url}
+                job.set_status("done", "ready")
+                with patch.dict("os.environ", {"DLDL_MODE": "personal"}):
+                    response = self.client.get(url)
+                    self.assertEqual(response.headers["content-type"], mime)
+                    self.assertEqual(response.content, b"audio")
+                with patch.dict("os.environ", {"DLDL_MODE": "shared"}):
+                    self.assertEqual(self.client.get(url).status_code, 404)
+                    credentials = {"job_id": job.id, "job_token": job.access_token}
+                    self.assertEqual(self.client.post(url, json=credentials).content, b"audio")
+                    credentials["job_token"] = "wrong"
+                    self.assertEqual(self.client.post(url, json=credentials).status_code, 404)
+
+    def test_personal_download_does_not_expose_staging_or_unrelated_originals(self) -> None:
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch("backend.api.routes.DOWNLOAD_DIR", root))
+        with patch.dict("os.environ", {"DLDL_MODE": "personal"}):
+            for name in ("private.flac", "unrelated.wav", ".source-test.a.mp3", ".cover-test.b.mp3", ".encode-test.c.mp3"):
+                (root / name).write_bytes(b"unrelated")
+                self.assertEqual(self.client.get(f"/downloads/{name}").status_code, 404)
 
     def test_personal_mode_keeps_direct_file_download(self) -> None:
         with TemporaryDirectory() as temp_dir:

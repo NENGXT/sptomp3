@@ -235,6 +235,12 @@ class FrontendContractTests(unittest.TestCase):
         self.assertIn("grid-template-columns: 1fr", self.css)
 
     def test_advanced_audio_options_are_connected_to_real_requests(self) -> None:
+        self.assertIn('id="audio-format"', self.html)
+        self.assertIn('value="mp3" selected>MP3', self.html)
+        self.assertIn('value="original">原始音轨', self.html)
+        self.assertIn('value="native">仅原生 320 MP3 或无损', self.html)
+        self.assertIn("quality_mode: qualityMode", self.javascript)
+        self.assertIn("keep_original: keepOriginal", self.javascript)
         self.assertIn('id="audio-bitrate"', self.html)
         self.assertIn('value="0" selected>智能最高（推荐）', self.html)
         self.assertIn('>320 kbps<', self.html)
@@ -248,8 +254,8 @@ class FrontendContractTests(unittest.TestCase):
         self.assertIn("formatOutputAudioSpec(result)", self.javascript)
         self.assertIn('querySelector("#audio-bitrate")', self.javascript)
         self.assertIn('querySelector("#audio-sample-rate")', self.javascript)
-        self.assertIn("audio_bitrate_kbps: Number(audioBitrateSelect.value)", self.javascript)
-        self.assertIn("audio_sample_rate_hz: Number(audioSampleRateSelect.value)", self.javascript)
+        self.assertIn("audio_bitrate_kbps: keepOriginal ? 0 : Number(audioBitrateSelect.value)", self.javascript)
+        self.assertIn("audio_sample_rate_hz: keepOriginal ? 0 : Number(audioSampleRateSelect.value)", self.javascript)
 
     def test_shared_mode_has_invite_gate_and_task_token_flow(self) -> None:
         self.assertIn('id="access-gate"', self.html)
@@ -410,14 +416,16 @@ function context() {
       removeAttribute(k) { attributes.delete(k); delete this[k]; }};
   }
   for (const name of ["resultTitle", "trackTitle", "sourceAudioSpec", "outputAudioSpec", "downloadLink",
-    "protectedDownloadButton", "resultExpiry", "cover", "resultPanel", "appCard"]) fixture[name] = element();
+    "sourceProvider", "sourceQuality", "sourceDetails", "protectedDownloadButton",
+    "resultExpiry", "cover", "resultPanel", "appCard", "fileBadge", "outputFormat"]) fixture[name] = element();
   Object.assign(fixture, {
+    downloadLabels: [element(), element()],
     labelByStatus: {done: "完成"}, formatSourceAudioSpec: () => "", formatOutputAudioSpec: () => "",
     renderHistory() {}, finishActiveTask() {fixture.taskRunId++; fixture.currentJobId = fixture.currentJobToken = null;},
     setSubmitting() {fixture.isRunning = fixture.isCancelling = false;}, saved: [],
     saveBlob: (blob, name) => fixture.saved.push([blob, name]),
   });
-  vm.runInContext(["renderJobState", "renderResult", "downloadCompletedFile", "pollJob", "clearResultState"]
+  vm.runInContext(["renderJobState", "renderResult", "renderSourceDetails", "downloadCompletedFile", "pollJob", "clearResultState"]
     .map(extract).join("\n"), fixture);
   const result = {title: "Fixture", file_name: "fixture.mp3", download_url: "/downloads/fixture.mp3"};
   const done = {status: "done", result: {...result, download_method: "POST"}};
@@ -455,12 +463,33 @@ function context() {
   assert.equal(fixture.downloadLink.hidden, false);
   assert.equal(fixture.downloadLink.href, result.download_url);
   assert.equal(fixture.downloadLink.download, result.file_name);
+  assert.equal(fixture.fileBadge.textContent, "MP3");
+  fixture.renderResult({...result, audio_output_format: "flac"}, "personal", null);
+  assert.equal(fixture.outputFormat.textContent, "输出 FLAC");
+  assert.ok(fixture.downloadLabels.every(label => label.textContent === "FLAC ↓"));
   assert.equal(fixture.protectedDownloadButton.hidden, true);
+  fixture.renderSourceDetails({matched_source: "provider_audius", source_url: "https://audius.co/test/song", audio_output_mode: "native"});
+  assert.equal(fixture.sourceProvider.href, "https://audius.co/test/song");
+  assert.equal(fixture.sourceQuality.textContent, "原文件校验通过");
+  fixture.renderSourceDetails({matched_source: "provider_audius", source_url: "https://audius.co.example.org/test", audio_output_mode: "original", metadata_source: "spotify"});
+  assert.equal(fixture.sourceProvider.href, undefined);
+  assert.ok(fixture.sourceQuality.textContent.includes("已保留当前音质"));
+  fixture.renderSourceDetails({metadata_source: "spotify", audio_output_mode: "original", quality_search_incomplete: true});
+  assert.ok(fixture.sourceQuality.textContent.includes("部分来源暂不可用"));
+  fixture.renderSourceDetails({metadata_source: "spotify", audio_output_mode: "original", matched_source: "soundcloud"});
+  assert.ok(fixture.sourceQuality.textContent.includes("SoundCloud"));
+  fixture.renderSourceDetails({metadata_source: "spotify", audio_output_mode: "native", matched_source: "provider_library"});
+  assert.ok(fixture.sourceQuality.textContent.includes("个人曲库"));
+  assert.equal(fixture.sourceProvider.href, undefined);
 
   const specs = {};
   vm.createContext(specs);
   vm.runInContext(extract("formatSampleRate") + "\n" + extract("formatOutputAudioSpec"), specs);
   assert.equal(specs.formatOutputAudioSpec({}), "未提供输出规格");
+  assert.equal(specs.formatOutputAudioSpec({audio_output_mode: "native", source_audio_codec: "mp3"}), "320 kbps · 原始 MP3");
+  assert.equal(specs.formatOutputAudioSpec({audio_output_mode: "native", source_audio_codec: "flac"}), "无损编码 · 原文件");
+  assert.equal(specs.formatOutputAudioSpec({audio_sample_rate_hz: 96000, audio_output_mode: "original"}), "96 kHz · 免转码");
+  assert.equal(specs.formatOutputAudioSpec({audio_bitrate_kbps: 185, audio_output_mode: "copy"}), "185 kbps · 免转码");
   assert.equal(specs.formatOutputAudioSpec({audio_bitrate_kbps: 320, audio_sample_rate_hz: 44100, audio_output_mode: "smart"}), "320 kbps · 44.1 kHz · 智能选择");
   assert.equal(specs.formatOutputAudioSpec({audio_bitrate_kbps: "bad", audio_sample_rate_hz: -1}), "未提供输出规格");
   const s = context();

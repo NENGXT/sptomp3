@@ -13,6 +13,7 @@ T = TypeVar("T")
 class ProviderAttempt(Generic[T]):
     name: str
     select: Callable[[], T]
+    service: str | None = None
 
 
 def run_provider_attempts(attempts: list[ProviderAttempt[T]]) -> tuple[T | None, dict[str, str]]:

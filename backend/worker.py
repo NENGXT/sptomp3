@@ -29,6 +29,8 @@ async def run() -> int:
             output_id=payload["job_id"],
             audio_bitrate_kbps=payload.get("audio_bitrate_kbps", AUTO_AUDIO_OPTION),
             audio_sample_rate_hz=payload.get("audio_sample_rate_hz", AUTO_AUDIO_OPTION),
+            keep_original=payload.get("keep_original", False),
+            quality_mode=payload.get("quality_mode", "standard"),
         )
         emit_result({"ok": True, "result": download_result_to_payload(result)})
         return 0

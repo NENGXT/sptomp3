@@ -101,8 +101,8 @@ class DownloadResult:
     matched_source: str | None = None
     matched_video_type: str | None = None
     cover_embedded: bool = False
-    audio_bitrate_kbps: int = 192
-    audio_sample_rate_hz: int = 44_100
+    audio_bitrate_kbps: int | None = None
+    audio_sample_rate_hz: int | None = None
     audio_output_mode: str = "manual"
     source_audio_codec: str | None = None
     source_audio_format: str | None = None
@@ -112,3 +112,6 @@ class DownloadResult:
     preview_only: bool = False
     preview_seconds: int | None = None
     provider_matches: tuple[dict[str, Any], ...] = ()
+    source_audio_channels: int | None = None
+    source_audio_bit_depth: int | None = None
+    quality_search_incomplete: bool = False

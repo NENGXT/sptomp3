@@ -13,6 +13,11 @@ const pasteButton = document.querySelector("#paste-button");
 const urlInput = document.querySelector("#track-url");
 const urlFeedback = document.querySelector("#url-feedback");
 const searchInput = document.querySelector("#search-query");
+const audioFormatSelect = document.querySelector("#audio-format");
+const audioOptionGrid = document.querySelector(".audio-option-grid");
+const audioNote = document.querySelector("#audio-note");
+const mp3Note = audioNote.textContent;
+const toolTitle = document.querySelector("#tool-title");
 const audioBitrateSelect = document.querySelector("#audio-bitrate");
 const audioSampleRateSelect = document.querySelector("#audio-sample-rate");
 const advancedOptions = document.querySelector(".advanced-options");
@@ -40,8 +45,14 @@ const resultPanel = document.querySelector("#result");
 const cover = document.querySelector("#cover");
 const resultTitle = document.querySelector("#result-title");
 const trackTitle = document.querySelector("#track-title");
+const fileBadge = document.querySelector(".file-badge");
+const outputFormat = document.querySelector("#output-format");
+const downloadLabels = document.querySelectorAll(".download-button strong");
 const sourceAudioSpec = document.querySelector("#source-audio-spec");
 const outputAudioSpec = document.querySelector("#output-audio-spec");
+const sourceDetails = document.querySelector(".source-details");
+const sourceProvider = document.querySelector("#source-provider");
+const sourceQuality = document.querySelector("#source-quality");
 const downloadLink = document.querySelector("#download-link");
 const protectedDownloadButton = document.querySelector("#protected-download-button");
 const resultExpiry = document.querySelector(".result-expiry");
@@ -263,7 +274,7 @@ const detailByStatus = {
   idle: "贴入链接后，三个处理阶段会依次点亮。",
   queued: "如果已有任务正在运行，这里会短暂等待可用位置。",
   metadata: "正在确认歌曲身份；可靠信息不足时会停止，不会靠猜测下载。",
-  downloading: "音源核对和转码通常最耗时，请保持这个页面打开。",
+  downloading: "正在检查音源，较大的无损文件可能需要几分钟。",
   done: "文件已保存在本地临时目录，请及时下载。",
   error: "修改或更换链接后可以直接重新生成，之前的失败任务不会影响下一次。",
   reconnecting: "本地任务可能仍在后台运行，请不要重复提交。",
@@ -287,6 +298,7 @@ const stageIndexByStatus = {
 };
 
 let isRunning = false;
+let formatChosen = false;
 let elapsedTimer = null;
 let startedAt = 0;
 let dragDepth = 0;
@@ -322,8 +334,18 @@ const ERROR_PRESENTATIONS = {
   },
   CONVERSION_FAILED: {
     message: "音频文件生成失败。",
-    detail: "请重试一次；如果持续失败，可以降低音质后再生成。",
+    detail: "请检查音源是否完整，或换一个音乐平台的单曲链接。",
     retryable: true,
+  },
+  ORIGINAL_UNSUPPORTED: {
+    message: "暂不支持直接保存这种音轨。",
+    detail: "请在高级选项中把输出格式改为 MP3，再重新生成。",
+    retryable: false,
+  },
+  NATIVE_UNAVAILABLE: {
+    message: "没有找到同一录音的原生 320 MP3 或无损文件。",
+    detail: "本次没有降级。可在高级选项中选择「原始音轨」，自动保存可用音质。",
+    retryable: false,
   },
   QUEUE_FULL: {
     message: "当前处理任务较多。",
@@ -480,6 +502,15 @@ pasteButton.addEventListener("click", async () => {
     urlInput.focus();
   }
 });
+
+audioFormatSelect.addEventListener("change", () => {
+  formatChosen = true;
+  setSubmitting(isRunning);
+  updateUrlState();
+});
+for (const control of [audioBitrateSelect, audioSampleRateSelect]) {
+  control.addEventListener("change", () => { formatChosen = true; });
+}
 
 advancedToggle.addEventListener("click", () => {
   setAdvancedOptionsOpen(advancedToggle.getAttribute("aria-expanded") !== "true");
@@ -646,11 +677,16 @@ async function startTask() {
   setSubmitting(true);
   startElapsedTimer();
 
+  const keepOriginal = audioFormatSelect.value !== "mp3";
+  const qualityMode = audioFormatSelect.value === "native" ? "strict"
+    : keepOriginal && assessment.platform === "Spotify" ? "auto" : "standard";
   const payload = {
     track_url: urlInput.value.trim(),
     search_query: searchInput.value.trim() || null,
-    audio_bitrate_kbps: Number(audioBitrateSelect.value),
-    audio_sample_rate_hz: Number(audioSampleRateSelect.value),
+    keep_original: keepOriginal,
+    quality_mode: qualityMode,
+    audio_bitrate_kbps: keepOriginal ? 0 : Number(audioBitrateSelect.value),
+    audio_sample_rate_hz: keepOriginal ? 0 : Number(audioSampleRateSelect.value),
   };
 
   try {
@@ -668,6 +704,11 @@ async function startTask() {
       jobToken: data.job_token,
       trackUrl: payload.track_url,
       searchQuery: payload.search_query,
+      keepOriginal,
+      qualityMode,
+      formatChosen,
+      bitrate: audioBitrateSelect.value,
+      sampleRate: audioSampleRateSelect.value,
       startedAt,
     });
     currentJobId = data.job_id;
@@ -828,6 +869,7 @@ function clearResultState() {
   trackTitle.textContent = "";
   sourceAudioSpec.textContent = "";
   outputAudioSpec.textContent = "";
+  renderSourceDetails({});
   cover.removeAttribute("src");
   cover.alt = "";
   cover.hidden = true;
@@ -912,8 +954,19 @@ function setSubmitting(running, retry = false) {
   form.setAttribute("aria-busy", String(running));
   urlInput.readOnly = running;
   searchInput.readOnly = running;
-  audioBitrateSelect.disabled = running;
-  audioSampleRateSelect.disabled = running;
+  const original = audioFormatSelect.value !== "mp3";
+  const native = audioFormatSelect.value === "native";
+  const action = native ? "仅下载 320 或无损" : original ? "保留原始音轨" : "生成 MP3";
+  audioOptionGrid.classList.toggle("is-original", original);
+  audioFormatSelect.disabled = running;
+  audioBitrateSelect.disabled = running || original;
+  audioSampleRateSelect.disabled = running || original;
+  toolTitle.textContent = "粘贴音乐链接，" + action;
+  audioNote.textContent = native
+    ? "只保存通过校验的原生 320 kbps MP3 或无损文件。没有合格音源时停止。"
+    : original
+    ? "Spotify 优先查找原生 320 kbps MP3 或无损文件。没有时保留可用原始音轨，显示实际码率，全程免转码。"
+    : mp3Note;
   pasteButton.disabled = running;
   submitButton.classList.toggle("is-running", running);
   if (!running) {
@@ -928,12 +981,12 @@ function setSubmitting(running, retry = false) {
     : "开始严格匹配";
   submitButton.querySelector(".button-copy strong").textContent = retry
     ? "重新生成"
-    : "生成 MP3";
+    : action;
 
   if (running) {
     setButtonProgress(Number(submitButton.dataset.progress) || 0);
   } else {
-    submitButton.setAttribute("aria-label", retry ? "重新生成 MP3" : "生成 MP3");
+    submitButton.setAttribute("aria-label", retry ? "重新生成" : action);
     setButtonProgress(0, false);
   }
 
@@ -982,7 +1035,15 @@ function updateStages(status) {
 
 function updateUrlState() {
   const assessment = assessUrl(urlInput.value);
-  setUrlFeedback(assessment.label, assessment.tone);
+  if (!isRunning && !formatChosen) {
+    const format = assessment.platform === "Spotify" ? "original" : "mp3";
+    if (audioFormatSelect.value !== format) {
+      audioFormatSelect.value = format;
+      setSubmitting(false);
+    }
+  }
+  const auto = assessment.platform === "Spotify" && audioFormatSelect.value === "original";
+  setUrlFeedback(auto ? "Spotify 单曲 · 无损或原生 320 优先" : assessment.label, assessment.tone);
   urlInput.setCustomValidity(assessment.valid || !urlInput.value.trim() ? "" : assessment.label);
   syncSubmitAvailability(assessment);
 }
@@ -1024,7 +1085,7 @@ function assessUrl(rawValue) {
   }
 
   if (knownPlatform) {
-    return { valid: true, tone: "success", label: `已识别：${knownPlatform} 单曲` };
+    return { valid: true, tone: "success", platform: knownPlatform, label: `已识别：${knownPlatform} 单曲` };
   }
 
   return { valid: true, tone: "working", label: "将尝试跨平台识别" };
@@ -1092,6 +1153,7 @@ function updateElapsedTime() {
 function resetForNewTask() {
   finishActiveTask({ resetElapsed: true });
   form.reset();
+  formatChosen = false;
   setAdvancedOptionsOpen(false);
   dragDepth = 0;
   inputDeck.dataset.drop = "false";
@@ -1138,6 +1200,10 @@ function restoreActiveJob() {
 
   urlInput.value = activeJob.trackUrl;
   searchInput.value = activeJob.searchQuery || "";
+  formatChosen = activeJob.formatChosen ?? true;
+  audioFormatSelect.value = activeJob.qualityMode === "strict" ? "native" : activeJob.keepOriginal ? "original" : "mp3";
+  audioBitrateSelect.value = activeJob.bitrate || "0";
+  audioSampleRateSelect.value = activeJob.sampleRate || "0";
   updateUrlState();
   setUi("恢复中", "正在接回刷新前的处理任务。", "queued");
   statusDetail.textContent = "任务仍在本机后台运行，页面会继续读取它的最新状态。";
@@ -1164,11 +1230,16 @@ function renderHistory(items = []) {
 }
 
 function renderResult(result, jobId, jobToken) {
+  const format = String(result.audio_output_format || "mp3").toUpperCase();
+  fileBadge.textContent = format;
+  outputFormat.textContent = "输出 " + format;
+  downloadLabels.forEach((label) => { label.textContent = format + " ↓"; });
   resultTitle.textContent = result.title;
   resultTitle.title = result.title;
   trackTitle.textContent = result.artist || "未知歌手";
   sourceAudioSpec.textContent = formatSourceAudioSpec(result);
   outputAudioSpec.textContent = formatOutputAudioSpec(result);
+  renderSourceDetails(result);
   completedDownload = result.download_method === "POST"
     ? {
         url: result.download_url,
@@ -1214,12 +1285,54 @@ function saveBlob(blob, fileName) {
   window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
 }
 
+function renderSourceDetails(result) {
+  const providers = {
+    provider_incompetech: ["Incompetech", "https://incompetech.com/"],
+    provider_commons: ["Wikimedia Commons", "https://commons.wikimedia.org/"],
+    provider_scott_buckley: ["Scott Buckley · CC BY 4.0", "https://www.scottbuckley.com.au/"],
+    provider_audius: ["Audius", "https://audius.co/"],
+    provider_free_to_use: ["Free To Use · 查看署名要求", "https://freetouse.com/"],
+    provider_netease: ["网易云音乐", "https://music.163.com/song?id="],
+  };
+  const provider = providers[result.matched_source];
+  sourceProvider.removeAttribute("href");
+  sourceProvider.textContent = "";
+  if (provider && result.source_url?.startsWith(provider[1])) {
+    sourceProvider.href = result.source_url;
+    sourceProvider.textContent = provider[0] + " ↗";
+  }
+  const notes = [];
+  const sources = {
+    provider_library: "个人曲库",
+    youtube_music: "YouTube Music",
+    youtube_music_spotdl: "YouTube Music",
+    songlink_youtube_music: "YouTube Music",
+    youtube_official: "YouTube",
+    soundcloud: "SoundCloud",
+    netease: "网易云音乐",
+  };
+  if (result.metadata_source === "spotify" && ["native", "original"].includes(result.audio_output_mode)
+      && sources[result.matched_source]) {
+    notes.push(sources[result.matched_source]);
+  }
+  if (result.isrc_verified) notes.push("录音编号一致");
+  if (result.audio_output_mode === "native") {
+    notes.push("原文件校验通过");
+  } else if (result.audio_output_mode === "original" && result.metadata_source === "spotify") {
+    notes.push(result.quality_search_incomplete ? "部分来源暂不可用，已保留当前音质" : "未找到原生 320 或无损，已保留当前音质");
+  }
+  sourceQuality.textContent = notes.join(" · ");
+  sourceDetails.hidden = !sourceProvider.textContent && !notes.length;
+}
+
 function formatSourceAudioSpec(result) {
   const parts = [];
   const format = String(result.source_audio_format || "").split(",")[0].toUpperCase();
   const codec = String(result.source_audio_codec || "").toUpperCase();
   if (format) parts.push(format);
   if (codec && codec !== format) parts.push(codec);
+  if (result.source_audio_bit_depth) parts.push(result.source_audio_bit_depth + " bit");
+  if (result.source_audio_channels) parts.push(result.source_audio_channels + " 声道");
   if (result.source_audio_bitrate_kbps) parts.push(`约 ${result.source_audio_bitrate_kbps} kbps`);
   if (result.source_audio_sample_rate_hz) parts.push(formatSampleRate(result.source_audio_sample_rate_hz));
   return parts.length ? parts.join(" · ") : "来源未提供完整规格";
@@ -1229,8 +1342,12 @@ function formatOutputAudioSpec(result) {
   const parts = [];
   const bitrate = Number(result.audio_bitrate_kbps);
   const sampleRate = Number(result.audio_sample_rate_hz);
+  if (result.audio_output_mode === "native") {
+    return result.source_audio_codec === "mp3" ? "320 kbps · 原始 MP3" : "无损编码 · 原文件";
+  }
   if (Number.isFinite(bitrate) && bitrate > 0) parts.push(`${bitrate} kbps`);
   if (Number.isFinite(sampleRate) && sampleRate > 0) parts.push(formatSampleRate(sampleRate));
+  if (result.audio_output_mode === "copy" || result.audio_output_mode === "original") parts.push("免转码");
   if (!parts.length) return "未提供输出规格";
   if (result.audio_output_mode === "smart") parts.push("智能选择");
   if (result.audio_output_mode === "manual") parts.push("手动设置");

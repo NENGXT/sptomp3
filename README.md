@@ -2,7 +2,7 @@
 
 [简体中文](README.md) | [English](README.en.md) | [日本語](README.ja.md)
 
-SPtoMP3 是一个本地运行的音乐链接转 MP3 工具。粘贴单首歌曲链接，程序会核对歌名、歌手和时长，尽量找到同一录音版本，再生成带封面和歌曲信息的 MP3。
+SPtoMP3 是一个本地运行的单曲下载工具。粘贴链接后，程序会核对歌名、艺人、版本、时长和可用的录音编号（ISRC）。Spotify 单曲默认保留原始音质，也可以手动生成 MP3。
 
 > 本项目仍处于早期阶段。匹配或下载可能因音乐平台调整而失效。
 
@@ -16,7 +16,7 @@ SPtoMP3 是一个本地运行的音乐链接转 MP3 工具。粘贴单首歌曲�
 
 ## 安装
 
-需要 Python 3、`ffmpeg` 和网络连接。
+需要 Python 3、`ffmpeg`、`ffprobe` 和网络连接。
 
 ```bash
 python3 -m venv .venv
@@ -28,6 +28,7 @@ pip install -r requirements.txt
 
 ```bash
 ffmpeg -version
+ffprobe -version
 ```
 
 ## 使用
@@ -39,6 +40,19 @@ macOS 可以双击 `Start-DLDL.command`，然后在自动打开的网页中粘�
 ```bash
 python -m backend.cli "歌曲链接"
 ```
+
+## 音质与格式
+
+- **粘贴 Spotify 单曲链接**后，默认优先查找原生 320 kbps MP3 或无损文件。如果没有，会比较通过录音核对的授权文件和各平台可用原轨，优先保存实测码率较高的音轨。页面显示来源、编码和实际码率。回退文件可能是 AAC、Opus 等，封装和标签可能变化，音频不重新编码。跨平台比较可能需要临时下载多个候选，会额外消耗时间和流量。不同编码的码率不能直接代表听感。
+- **仅接受高音质**时，在“高级选项 → 输出格式”选“仅原生 320 MP3 或无损”，或使用 `--native`。找不到合格文件就停止。程序逐帧检查 44.1 或 48 kHz 的 320 kbps MP3，也接受至少 16 位、44.1 kHz 的 FLAC、ALAC 或线性 PCM。通过后整文件复制、校验 SHA-256、完整解码，保留原有封面和标签。文件规格不能证明上游制作过程中从未使用有损音源。
+- **需要兼容 MP3**时，选择 MP3 或使用 `--mp3`。其他平台默认使用该模式。智能设置优先保留已有 MP3，必要时转换一次。提高输出码率无法恢复丢失的细节。其他平台也可用 `--original` 保留匹配到的音轨。
+
+### 高音质来源
+
+Spotify 只提供曲目身份。自动模式会先查授权文件，再用曲名和艺人等信息搜索 [Audius 开放下载](https://help.audius.co/product/editing-your-release)、[Wikimedia Commons](https://commons.wikimedia.org/)、[Incompetech](https://incompetech.com/music/royalty-free/licenses/) 和 [Scott Buckley](https://www.scottbuckley.com.au/library/)。个人模式还会检查 [Free To Use](https://freetouse.com/api) 的非付费曲目。对于 Spotify 单曲，也会核对网易云音乐的免费下载权限、专辑、全部艺人、曲名和时长。仅有试听权限或目录标注高音质都不算命中。使用作品前请核对来源页面的署名和许可要求，包括 [Free To Use 许可](https://freetouse.com/license)。商业发行的歌曲可能没有可下载的高音质原件。
+
+- **个人曲库**可通过环境变量 `SPTOMP3_AUTHORIZED_AUDIO_DIR` 指向你有权使用的音乐目录。仅个人模式检查此目录及子目录，跳过符号链接。文件名需包含曲名或 ISRC，文件内需要曲名、艺人和匹配的录音编号。缺少编号时要求曲名、艺人和专辑一致。两种情况都核对时长。未指定目录时不会扫描本机曲库。
+- **已有授权音源**可将环境变量 `SPTOMP3_AUTHORIZED_PROVIDER_MANIFEST` 指向本地 JSON 清单。清单中的 `tracks` 数组每项填写 `title`、`artist`、`duration_seconds`、`file_path` 或 `audio_url`，并明确设置 `download_authorized` 为布尔值 `true`。可补充 `album` 和 `isrc`。同一录音有多份身份校验相同的本地文件时，优先选择无损音轨。单曲 HTTP 原文件直链上限为 1 GiB，传输中断时会在剩余时间内重新下载一次。
 
 ## 项目目录
 

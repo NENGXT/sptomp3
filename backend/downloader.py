@@ -11,9 +11,13 @@ import os
 import re
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from dataclasses import replace
 from math import exp
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
+from urllib.parse import urlparse
 
 import httpx
 import requests
@@ -24,14 +28,24 @@ from ytmusicapi import YTMusic
 from .download import (
     DEFAULT_AUDIO_BITRATE_KBPS,
     DEFAULT_AUDIO_SAMPLE_RATE_HZ,
+    DOWNLOAD_TOTAL_TIMEOUT_SECONDS,
+    audio_source,
+    download_mp3_from_local_file,
     download_mp3_from_url,
     ensure_runtime_dependencies,
+    is_lossless_codec,
     normalize_audio_output_options,
+    original_file,
     output_job_tag,
+    resolve_local_audio_path,
 )
 from .errors import ErrorCode
 from .models import Candidate, DownloadError, DownloadResult, ProviderMatch, Selection, TrackMetadata
 from .providers import ProviderAttempt, run_provider_attempts
+from .providers.native import (
+    NETEASE_SEARCH_ENDPOINT, netease_download_allowed, same_recording_title, search_personal_library, search_public_originals,
+)
+from .services.audio_validation import probe_downloaded_audio, require_native_quality, validate_downloaded_audio
 from .text_matching import artist_matches, normalize_for_match, normalized_tokens, split_artist_names
 
 
@@ -43,7 +57,6 @@ TRUSTED_METADATA_SOURCES = {"spotify", "netease", "youtube_music", "songlink"}
 SPOTIFY_TOTP_SECRET = "GM3TMMJTGYZTQNZVGM4DINJZHA4TGOBYGMZTCMRTGEYDSMJRHE4TEOBUG4YTCMRUGQ4DQOJUGQYTAMRRGA2TCMJSHE3TCMBY"
 SPOTIFY_TOTP_VERSION = "61"
 SPOTIFY_BASE62_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
-NETEASE_SEARCH_ENDPOINT = "https://music.163.com/api/cloudsearch/pc"
 NETEASE_SUGGEST_ENDPOINT = "https://music.163.com/api/search/suggest/web"
 HTTP_METADATA_TIMEOUT = 8
 HTTP_FALLBACK_TIMEOUT = 4
@@ -504,6 +517,8 @@ def download_mp3_for_track(
     output_id: str | None = None,
     audio_bitrate_kbps: int = DEFAULT_AUDIO_BITRATE_KBPS,
     audio_sample_rate_hz: int = DEFAULT_AUDIO_SAMPLE_RATE_HZ,
+    keep_original: bool = False,
+    quality_mode: str = "standard",
 ) -> DownloadResult:
     ensure_runtime_dependencies()
     ensure_strict_metadata(metadata)
@@ -515,6 +530,9 @@ def download_mp3_for_track(
     output_dir.mkdir(parents=True, exist_ok=True)
     query = (override_query or build_search_query(metadata)).strip()
     base_name = build_unique_base_name(metadata, query, output_id)
+
+    if quality_mode in {"auto", "strict"}:
+        return _download_native(metadata, output_dir, base_name, query, strict=quality_mode == "strict")
 
     selection = select_best_audio_candidate(metadata, query)
     selected = selection.candidate
@@ -534,34 +552,16 @@ def download_mp3_for_track(
         matched_candidate=selected,
         audio_bitrate_kbps=audio_bitrate_kbps,
         audio_sample_rate_hz=audio_sample_rate_hz,
+        keep_original=keep_original,
     )
 
-    return DownloadResult(
-        title=result.title,
-        artist=result.artist,
-        album=result.album,
-        duration_seconds=result.duration_seconds,
-        source_title=selected.title,
-        source_url=result.source_url,
-        file_name=result.file_name,
-        file_path=result.file_path,
-        thumbnail_url=result.thumbnail_url,
-        match_score=result.match_score,
-        isrc=result.isrc,
-        metadata_source=result.metadata_source,
-        matched_artist=result.matched_artist,
-        matched_album=result.matched_album,
-        matched_duration_seconds=result.matched_duration_seconds,
-        matched_source=result.matched_source,
-        matched_video_type=result.matched_video_type,
-        cover_embedded=result.cover_embedded,
-        audio_bitrate_kbps=result.audio_bitrate_kbps,
-        audio_sample_rate_hz=result.audio_sample_rate_hz,
-        audio_output_mode=result.audio_output_mode,
-        source_audio_codec=result.source_audio_codec,
-        source_audio_format=result.source_audio_format,
-        source_audio_bitrate_kbps=result.source_audio_bitrate_kbps,
-        source_audio_sample_rate_hz=result.source_audio_sample_rate_hz,
+    return _with_selection(result, selection)
+
+
+def _with_selection(result: DownloadResult, selection: Selection) -> DownloadResult:
+    return replace(
+        result,
+        source_title=selection.candidate.title,
         preview_only=selection.preview_only,
         isrc_verified=selection.isrc_verified,
         preview_seconds=selection.preview_seconds,
@@ -569,17 +569,163 @@ def download_mp3_for_track(
     )
 
 
+def _native_identity_matches(metadata: TrackMetadata, item: ProviderMatch, *, pending_duration: bool = False) -> bool:
+    if not item.download_allowed or not item.audio_url or not item.artist or item.preview_seconds is not None:
+        return False
+    artists = {name.casefold() for name in split_artist_names(metadata.artist or "")}
+    actual = {name.casefold() for name in split_artist_names(item.artist)}
+    if not artists & actual or not same_recording_title(
+        metadata.title, item.title, verified=_isrc_matches(metadata.isrc, item.isrc),
+    ):
+        return False
+    if pending_duration and item.provider == "scott_buckley" and item.duration_seconds is None:
+        # This source only publishes a title and artist. Recheck after measuring the complete track.
+        return item.title.casefold() == metadata.title.casefold() and actual == artists == {"scott buckley"}
+    return bool(item.duration_seconds
+                and abs((metadata.duration_seconds or 0) - item.duration_seconds) <= 2
+                and provider_match_is_strict_match(metadata, item))
+
+
+def _download_native(
+    metadata: TrackMetadata, output_dir: Path, base_name: str, query: str, *, strict: bool,
+) -> DownloadResult:
+    failures: list[DownloadError] = []
+    alternatives: list[tuple[int, Selection, Path, str]] = []
+    # Leave time for a lower-rate original if a large master stalls.
+    deadline = time.monotonic() + DOWNLOAD_TOTAL_TIMEOUT_SECONDS - (0 if strict else 60)
+
+    def save(selection: Selection, source: Path, url: str, native: bool) -> DownloadResult:
+        result = download_mp3_from_local_file(
+            source, output_dir, base_name, metadata.title, metadata.artist, metadata.album,
+            metadata.duration_seconds, metadata.thumbnail_url, metadata.isrc, metadata.metadata_source,
+            selection.candidate.score, selection.candidate, source_url=url, native_only=native, keep_original=True,
+        )
+        return replace(_with_selection(result, selection), quality_search_incomplete=bool(failures) and not native)
+
+    def consider(selection: Selection, source: Path, url: str) -> DownloadResult | None:
+        profile = probe_downloaded_audio(source, measure_bitrate=True)
+        embedded = profile["tag_isrc"]
+        verified = _isrc_matches(metadata.isrc, embedded)
+        if metadata.isrc and embedded and not verified:
+            return None
+        title = profile["tag_title"]
+        if title and not same_recording_title(metadata.title, str(title), verified=verified):
+            if selection.provider_matches or version_markers(metadata.title) or not title_matches(metadata.title, str(title)):
+                return None
+        artist = profile["tag_artist"]
+        if artist and not any_artist_pair_matches(metadata.artist or "", str(artist)):
+            return None
+        try:
+            require_native_quality(profile, metadata.duration_seconds)
+        except DownloadError as exc:
+            if exc.code != ErrorCode.NATIVE_UNAVAILABLE:
+                raise
+            if not strict:
+                alternatives.append((int(profile["bitrate_kbps"] or 0), selection, source, url))
+            return None
+        return save(selection, source, url, native=True)
+
+    with ExitStack() as files:
+        for public in (False, True):
+            if public:
+                matches, errors = search_public_originals(metadata)
+                failures.extend(errors)
+            else:
+                matches = load_authorized_provider_manifest_matches(metadata)
+                try:
+                    matches.extend(search_personal_library(metadata))
+                except DownloadError as exc:
+                    failures.append(exc)
+            candidates = [item for item in matches if _native_identity_matches(metadata, item, pending_duration=public)]
+            if len(candidates) > 1:
+                candidates.sort(key=lambda item: (item.isrc_verified, _authorized_audio_quality(item)), reverse=True)
+            for item in candidates:
+                try:
+                    if public and item.provider == "netease":
+                        source, _, _ = files.enter_context(audio_source(item.audio_url, output_dir, base_name, deadline=deadline))
+                    else:
+                        source = files.enter_context(original_file(item.audio_url, output_dir, base_name, deadline=deadline))
+                    if item.duration_seconds is None:
+                        item = replace(item, duration_seconds=probe_downloaded_audio(source)["duration_seconds"])
+                        if not _native_identity_matches(metadata, item):
+                            continue
+                    score = score_provider_match(metadata, item.title, item.artist, item.album, item.duration_seconds, item.isrc)
+                    item = replace(item, score=score, isrc_verified=_isrc_matches(metadata.isrc, item.isrc))
+                    selection = _provider_selection(item, (item,))
+                    result = consider(selection, source, item.page_url or item.audio_url)
+                    if result:
+                        return result
+                except DownloadError as exc:
+                    if exc.code == ErrorCode.CANCELLED:
+                        raise
+                    logging.getLogger(__name__).warning("原文件未通过检查 %s (%s)", item.provider, exc.code.value)
+                    if exc.code != ErrorCode.NO_MATCH:
+                        failures.append(exc)
+
+        if not strict:
+            attempts = _stream_attempts(metadata, query, downloads_only=True)
+            # Overlap independent searches, but keep downloads sequential and isolated.
+            searches = files.enter_context(ThreadPoolExecutor(max_workers=3))
+            pending = {}
+            for attempt in attempts:
+                if attempt.service and attempt.service not in pending:
+                    pending[attempt.service] = searches.submit(attempt.select)
+            attempted: set[str] = set()
+            available: set[str] = set()
+            for attempt in attempts:
+                # Compare independent services. Alternate searches on the same service are for recovery only.
+                if attempt.service in available:
+                    continue
+                if alternatives and time.monotonic() >= deadline:
+                    failures.append(DownloadError("音源比选超时。", code=ErrorCode.SOURCE_UNAVAILABLE))
+                    break
+                try:
+                    search = pending.pop(attempt.service, None)
+                    try:
+                        selection = search.result() if search is not None else attempt.select()
+                    except (KeyError, ValueError, TypeError, OverflowError, requests.RequestException, httpx.HTTPError) as exc:
+                        reason = f"{attempt.name} 检索失败 ({type(exc).__name__})"
+                        logging.getLogger(__name__).warning("%s", reason)
+                        failures.append(DownloadError(reason, code=ErrorCode.SOURCE_UNAVAILABLE, retryable=True))
+                        continue
+                    if version_markers(metadata.title) and not same_recording_title(metadata.title, selection.candidate.title):
+                        continue
+                    address = selection.candidate.url
+                    if address in attempted:
+                        continue
+                    attempted.add(address)
+                    path, _, url = files.enter_context(audio_source(
+                        address, output_dir, base_name, deadline=deadline if alternatives else None,
+                    ))
+                    previous = len(alternatives)
+                    result = consider(selection, path, url)
+                    if result:
+                        return result
+                    if attempt.service and len(alternatives) > previous:
+                        available.add(attempt.service)
+                except DownloadError as exc:
+                    if exc.code == ErrorCode.CANCELLED:
+                        raise
+                    if exc.code != ErrorCode.NO_MATCH:
+                        failures.append(exc)
+            # On a tie prefer a verified recording ID, then preserve the original provider order.
+            alternatives.sort(key=lambda item: (item[0], item[1].isrc_verified), reverse=True)
+            for _, selection, source, url in alternatives:
+                try:
+                    return save(selection, source, url, native=False)
+                except DownloadError as exc:
+                    if exc.code == ErrorCode.CANCELLED:
+                        raise
+                    failures.append(exc)
+    if failures:
+        raise max(failures, key=lambda exc: exc.retryable)
+    if not strict:
+        raise DownloadError("没有找到能严格确认的同一录音。", code=ErrorCode.NO_MATCH)
+    raise DownloadError("没有找到符合原生音质要求的同一录音。", code=ErrorCode.NATIVE_UNAVAILABLE, retryable=False)
+
+
 def ensure_strict_metadata(metadata: TrackMetadata) -> None:
-    """Refuse to download if we don't have enough authoritative information.
-
-    Authoritative = metadata came from the user's original music-platform link
-    or a cross-platform resolver that returned enough structured identity data.
-
-    Required minimum:
-      - title
-      - artist
-      - duration
-    """
+    """Require a trusted title, artist and duration before matching."""
     if metadata.metadata_source not in TRUSTED_METADATA_SOURCES:
         raise DownloadError(
             "无法进行严格匹配：歌曲身份信息不是来自可信的原始音乐链接。"
@@ -601,24 +747,8 @@ def ensure_strict_metadata(metadata: TrackMetadata) -> None:
         )
 
 
-
 def select_best_audio_candidate(metadata: TrackMetadata, query: str) -> Selection:
-    """Pick the best audio source in strict priority order:
-
-      1. Authorized provider direct audio, when explicitly configured
-      2. song.link resolved YouTube Music ATV URL, when available
-      3. YouTube Music ATV search result
-      4. spotDL-like YouTube Music fuzzy result
-      5. Strict NetEase Cloud Music fallback
-      6. Strict official YouTube audio/video fallback
-      7. Strict public external source fallback (currently SoundCloud)
-      8. Raise with combined error info
-
-    Provider integrations are intentionally conservative. A catalog hit can
-    verify identity, but it becomes a download source only when it is an
-    explicitly authorized full-audio URL. Deezer API previews are not full MP3
-    downloads.
-    """
+    """Try authorized sources first. Catalog previews can verify identity but cannot supply a file."""
     provider_matches = collect_provider_matches(metadata)
     attempts: list[ProviderAttempt[Selection]] = [
         ProviderAttempt(
@@ -626,52 +756,35 @@ def select_best_audio_candidate(metadata: TrackMetadata, query: str) -> Selectio
             lambda: select_authorized_provider_candidate(metadata, provider_matches),
         )
     ]
-    if metadata.direct_audio_page_url:
-        attempts.append(
-            ProviderAttempt(
-                "song.link YouTube Music",
-                lambda: Selection(
-                    candidate=select_songlink_youtube_music_candidate(metadata),
-                    provider_matches=provider_matches,
-                ),
-            )
-        )
-    attempts.extend(
-        [
-            ProviderAttempt(
-                "YouTube Music 搜索",
-                lambda: Selection(
-                    candidate=select_best_youtube_music_candidate(metadata, query),
-                    provider_matches=provider_matches,
-                ),
-            ),
-            ProviderAttempt(
-                "spotDL-like YouTube Music",
-                lambda: Selection(
-                    candidate=select_spotdl_like_youtube_music_candidate(metadata, query),
-                    provider_matches=provider_matches,
-                ),
-            ),
-            ProviderAttempt(
-                "网易云音乐兜底",
-                lambda: Selection(candidate=select_netease_candidate(metadata, query), provider_matches=provider_matches),
-            ),
-            ProviderAttempt(
-                "官方 YouTube 兜底",
-                lambda: Selection(candidate=select_official_youtube_candidate(metadata), provider_matches=provider_matches),
-            ),
-            ProviderAttempt(
-                "SoundCloud 公开音源兜底",
-                lambda: Selection(candidate=select_soundcloud_candidate(metadata, query), provider_matches=provider_matches),
-            ),
-        ]
-    )
-
+    attempts.extend(_stream_attempts(metadata, query, provider_matches))
     selection, errors = run_provider_attempts(attempts)
     if selection is not None:
         return selection
     details = "\n".join(f"{name}: {message}" for name, message in errors.items())
     raise DownloadError(f"没有找到能严格确认的同一首歌。\n{details}")
+
+
+def _stream_attempts(
+    metadata: TrackMetadata, query: str, provider_matches: tuple[ProviderMatch, ...] = (),
+    *, downloads_only: bool = False,
+) -> list[ProviderAttempt[Selection]]:
+    def attempt(service: str, name: str, select: Callable[[], Candidate]) -> ProviderAttempt[Selection]:
+        return ProviderAttempt(name, lambda: Selection(select(), provider_matches=provider_matches), service=service)
+
+    attempts = []
+    if metadata.direct_audio_page_url:
+        attempts.append(attempt(
+            "youtube", "song.link YouTube Music", lambda: select_songlink_youtube_music_candidate(metadata),
+        ))
+    attempts.extend([
+        attempt("youtube", "YouTube Music 搜索", lambda: select_best_youtube_music_candidate(metadata, query)),
+        attempt("youtube", "spotDL-like YouTube Music", lambda: select_spotdl_like_youtube_music_candidate(metadata, query)),
+        attempt("netease", "网易云音乐兜底",
+                lambda: select_netease_candidate(metadata, query, downloads_only=downloads_only)),
+        attempt("youtube", "官方 YouTube 兜底", lambda: select_official_youtube_candidate(metadata)),
+        attempt("soundcloud", "SoundCloud 公开音源兜底", lambda: select_soundcloud_candidate(metadata, query)),
+    ])
+    return attempts
 
 
 def _isrc_matches(expected: str | None, actual: str | None) -> bool:
@@ -687,6 +800,25 @@ def collect_provider_matches(metadata: TrackMetadata) -> tuple[ProviderMatch, ..
     return tuple(matches)
 
 
+def _authorized_audio_quality(item: ProviderMatch) -> tuple[int, int, int, int]:
+    url = item.audio_url or ""
+    if url.lower().startswith(("https://", "http://")):
+        # Don't download multiple files to rank them. Verify the chosen stream after download.
+        extension = Path(urlparse(url).path).suffix[1:].lower()
+        return int(is_lossless_codec(extension)), 0, 0, 0
+    local = resolve_local_audio_path(url)
+    if local is None:
+        return -1, 0, 0, 0
+    try:
+        audio = validate_downloaded_audio(local, item.duration_seconds, measure_bitrate=True)
+    except DownloadError as exc:
+        logging.getLogger(__name__).warning("授权音源检查失败，降低该候选优先级 (%s)", exc.code.value)
+        return -1, 0, 0, 0
+    if is_lossless_codec(str(audio["codec"])):
+        return 1, int(audio["bit_depth"] or 0), int(audio["sample_rate_hz"] or 0), 0
+    return 0, 0, 0, int(audio["bitrate_kbps"] or 0)
+
+
 def select_authorized_provider_candidate(metadata: TrackMetadata, matches: tuple[ProviderMatch, ...]) -> Selection:
     candidates = [
         item
@@ -700,7 +832,13 @@ def select_authorized_provider_candidate(metadata: TrackMetadata, matches: tuple
         summary = summarize_provider_matches(matches)
         raise DownloadError(summary or "没有配置已授权的完整音频 provider。")
 
-    selected = max(candidates, key=lambda item: item.score)
+    best_identity = max((item.score, item.isrc_verified) for item in candidates)
+    tied = [item for item in candidates if (item.score, item.isrc_verified) == best_identity]
+    selected = max(tied, key=_authorized_audio_quality) if len(tied) > 1 else tied[0]
+    return _provider_selection(selected, matches)
+
+
+def _provider_selection(selected: ProviderMatch, matches: tuple[ProviderMatch, ...]) -> Selection:
     candidate = Candidate(
         title=selected.title,
         url=selected.audio_url or "",
@@ -791,7 +929,7 @@ def provider_match_from_manifest_item(raw: dict[str, Any], metadata: TrackMetada
     )
     page_url = _optional_text(raw.get("page_url") or raw.get("url"))
     preview_seconds = _optional_int(raw.get("preview_seconds"))
-    download_allowed = bool(raw.get("download_authorized") or raw.get("download_allowed"))
+    download_allowed = raw.get("download_authorized", raw.get("download_allowed")) is True
     score = score_provider_match(metadata, title, artist, album, duration, isrc)
     return ProviderMatch(
         provider=provider,
@@ -1216,7 +1354,7 @@ def spotdl_like_match_score(
     if not has_common_title_word(metadata.title, title):
         return None
 
-    artist_score = spotdl_like_artist_score(metadata, title, artist, verified)
+    artist_score = spotdl_like_artist_score(metadata, title, artist)
     if artist_score < 70:
         return None
 
@@ -1244,7 +1382,7 @@ def spotdl_like_match_score(
     return min(average_score, 100.0)
 
 
-def spotdl_like_artist_score(metadata: TrackMetadata, title: str, artist: str | None, verified: bool) -> float:
+def spotdl_like_artist_score(metadata: TrackMetadata, title: str, artist: str | None) -> float:
     if not metadata.artist:
         return 100.0
     if not artist:
@@ -1267,9 +1405,6 @@ def spotdl_like_artist_score(metadata: TrackMetadata, title: str, artist: str | 
             hits += 1
     if hits:
         score = max(score, hits / len(expected_artists) * 100)
-
-    if verified and metadata.album:
-        score = max(score, 70.0 if normalize_for_match(metadata.title) in normalize_for_match(title) else score)
 
     return score
 
@@ -1437,7 +1572,7 @@ def select_soundcloud_candidate(metadata: TrackMetadata, query: str) -> Candidat
     return max(candidates, key=lambda item: item.score)
 
 
-def select_netease_candidate(metadata: TrackMetadata, query: str) -> Candidate:
+def select_netease_candidate(metadata: TrackMetadata, query: str, *, downloads_only: bool = False) -> Candidate:
     candidates: list[Candidate] = []
     headers = {
         "user-agent": "Mozilla/5.0",
@@ -1446,13 +1581,15 @@ def select_netease_candidate(metadata: TrackMetadata, query: str) -> Candidate:
     try:
         with httpx.Client(timeout=HTTP_FALLBACK_TIMEOUT, follow_redirects=True, headers=headers) as client:
             for search_query in build_netease_search_queries(metadata, query):
-                suggest_response = client.get(
-                    NETEASE_SUGGEST_ENDPOINT,
-                    params={"s": search_query, "csrf_token": ""},
-                )
-                if suggest_response.status_code < 400:
-                    suggest_data: dict[str, Any] = suggest_response.json()
-                    candidates.extend(netease_search_data_to_candidates(metadata, suggest_data))
+                # Suggestions don't establish download rights.
+                if not downloads_only:
+                    suggest_response = client.get(
+                        NETEASE_SUGGEST_ENDPOINT,
+                        params={"s": search_query, "csrf_token": ""},
+                    )
+                    if suggest_response.status_code < 400:
+                        suggest_data: dict[str, Any] = suggest_response.json()
+                        candidates.extend(netease_search_data_to_candidates(metadata, suggest_data))
 
                 response = client.get(
                     NETEASE_SEARCH_ENDPOINT,
@@ -1461,7 +1598,7 @@ def select_netease_candidate(metadata: TrackMetadata, query: str) -> Candidate:
                 if response.status_code >= 400:
                     continue
                 data: dict[str, Any] = response.json()
-                candidates.extend(netease_search_data_to_candidates(metadata, data))
+                candidates.extend(netease_search_data_to_candidates(metadata, data, downloads_only=downloads_only))
     except Exception as exc:
         raise DownloadError(f"搜索网易云音乐失败：{exc}") from exc
 
@@ -1492,7 +1629,9 @@ def build_netease_search_queries(metadata: TrackMetadata, fallback_query: str) -
     return unique
 
 
-def netease_search_data_to_candidates(metadata: TrackMetadata, data: dict[str, Any]) -> list[Candidate]:
+def netease_search_data_to_candidates(
+    metadata: TrackMetadata, data: dict[str, Any], *, downloads_only: bool = False,
+) -> list[Candidate]:
     songs = data.get("result", {}).get("songs") if isinstance(data.get("result"), dict) else None
     if not isinstance(songs, list):
         return []
@@ -1507,6 +1646,8 @@ def netease_search_data_to_candidates(metadata: TrackMetadata, data: dict[str, A
         if not song_id or not title or song_id in seen_ids:
             continue
         if not netease_song_is_publicly_playable(song):
+            continue
+        if downloads_only and not netease_download_allowed(song):
             continue
         seen_ids.add(song_id)
 
@@ -1726,17 +1867,11 @@ def public_external_candidate_is_match(metadata: TrackMetadata, candidate: Candi
     if not candidate_title_matches(metadata, candidate) and not is_exact_title_duration_with_any_artist_match(metadata, candidate):
         return False
 
-    if not metadata.artist:
+    # A repost can repeat the exact artist and title in its name. Check the uploader independently.
+    if not metadata.artist or not candidate.artist:
         return False
-    if candidate.artist and artist_matches(metadata.artist, candidate.artist):
-        return True
-    title_norm = normalize_for_match(candidate.title)
-    artist_hits = [
-        artist
-        for artist in split_artist_names(metadata.artist)
-        if normalize_for_match(artist).replace(" ", "") in title_norm.replace(" ", "")
-    ]
-    return bool(artist_hits)
+    credits = [metadata.artist, *split_artist_names(metadata.artist)]
+    return candidate.artist.strip().casefold() in {credit.strip().casefold() for credit in credits}
 
 
 def score_public_external_candidate(metadata: TrackMetadata, title: str, uploader: str | None, duration_seconds: int | None) -> int:
@@ -1745,8 +1880,6 @@ def score_public_external_candidate(metadata: TrackMetadata, title: str, uploade
         score += 220
     if metadata.artist and uploader and artist_matches(metadata.artist, uploader):
         score += 180
-    elif metadata.artist and normalize_for_match(metadata.artist).replace(" ", "") in normalize_for_match(title).replace(" ", ""):
-        score += 140
     if metadata.duration_seconds and duration_seconds:
         diff = abs(metadata.duration_seconds - duration_seconds)
         score += max(0, 120 - diff * 30)
@@ -2083,8 +2216,15 @@ def _join_ytmusic_artists(value: Any) -> str | None:
     for item in value:
         if isinstance(item, dict):
             name = _optional_text(item.get("name"))
-            if name:
-                names.append(name)
+            if not name:
+                continue
+            # A nonbreaking space can make ytmusicapi treat a play count as an unlinked artist.
+            if not item.get("id") and re.fullmatch(
+                r"\d[\d.,\s]*(?:[KMB]|Tsd\.?|Mio\.?|Mrd\.?)?\s+(?:views?|plays?|Wiedergaben?|Aufrufe?)",
+                name, re.IGNORECASE,
+            ):
+                continue
+            names.append(name)
     return ", ".join(names) if names else None
 
 

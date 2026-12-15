@@ -1,14 +1,15 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
 from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from ..access import SUBMISSION_LIMITER, app_mode, client_key, invite_is_configured, invite_is_valid, token_matches
-from ..download import AUTO_AUDIO_OPTION, normalize_audio_output_options
-from ..downloader import DownloadError, validate_music_track_url
+from ..download import AUDIO_MEDIA_TYPES, AUTO_AUDIO_OPTION, is_generated_audio_file, normalize_audio_output_options
+from ..downloader import DownloadError, validate_music_track_url, validate_spotify_track_url_or_none
 from ..errors import ErrorCode, error_payload
 from ..jobs import JOBS, JobQueueFullError, cancel_job, cleanup_expired_artifacts, create_job, get_job_payload
 from ..services.job_runner import run_download_job
@@ -25,6 +26,8 @@ class PrepareRequest(BaseModel):
     search_query: str | None = Field(default=None, max_length=300)
     audio_bitrate_kbps: int = AUTO_AUDIO_OPTION
     audio_sample_rate_hz: int = AUTO_AUDIO_OPTION
+    keep_original: bool = False
+    quality_mode: Literal["auto", "strict", "standard"] | None = None
 
 
 class DownloadRequest(BaseModel):
@@ -72,6 +75,13 @@ async def prepare_mp3(
     except DownloadError:
         return error_payload(ErrorCode.INVALID_REQUEST)
 
+    quality_mode = payload.quality_mode
+    if quality_mode is None:
+        automatic = validate_spotify_track_url_or_none(track_url) and not (audio_bitrate_kbps or audio_sample_rate_hz)
+        quality_mode = "auto" if automatic else "standard"
+    if quality_mode != "standard" and (audio_bitrate_kbps or audio_sample_rate_hz):
+        return error_payload(ErrorCode.INVALID_REQUEST)
+
     if app_mode() == "shared":
         allowed, error = SUBMISSION_LIMITER.allow(client_key(request))
         if not allowed:
@@ -89,6 +99,8 @@ async def prepare_mp3(
         audio_bitrate_kbps,
         audio_sample_rate_hz,
         DOWNLOAD_DIR,
+        keep_original=payload.keep_original or quality_mode != "standard",
+        quality_mode=quality_mode,
     )
     return {"ok": True, "job_id": job.id, "job_token": job.access_token}
 
@@ -153,6 +165,11 @@ async def download_protected_file(file_name: str, payload: DownloadRequest) -> F
 
 def _file_response(file_name: str) -> FileResponse:
     target = DOWNLOAD_DIR / Path(file_name).name
-    if target.suffix.lower() != ".mp3" or target.is_symlink() or not target.is_file():
-        raise HTTPException(status_code=404, detail="没有找到这个 MP3 文件。")
-    return FileResponse(target, media_type="audio/mpeg", filename=target.name)
+    media_type = AUDIO_MEDIA_TYPES.get(target.suffix.lower())
+    if (
+        not media_type or target.is_symlink() or not target.is_file()
+        or target.name.startswith((".source-", ".cover-", ".encode-"))
+        or (target.suffix.lower() != ".mp3" and not is_generated_audio_file(target))
+    ):
+        raise HTTPException(status_code=404, detail="没有找到这个音频文件。")
+    return FileResponse(target, media_type=media_type, filename=target.name)

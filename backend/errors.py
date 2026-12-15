@@ -9,6 +9,8 @@ class ErrorCode(str, Enum):
     NO_MATCH = "NO_MATCH"
     SOURCE_UNAVAILABLE = "SOURCE_UNAVAILABLE"
     CONVERSION_FAILED = "CONVERSION_FAILED"
+    ORIGINAL_UNSUPPORTED = "ORIGINAL_UNSUPPORTED"
+    NATIVE_UNAVAILABLE = "NATIVE_UNAVAILABLE"
     QUEUE_FULL = "QUEUE_FULL"
     RATE_LIMITED = "RATE_LIMITED"
     CANCELLED = "CANCELLED"
@@ -24,6 +26,8 @@ PUBLIC_ERROR_MESSAGES: dict[ErrorCode, str] = {
     ErrorCode.NO_MATCH: "没有找到能够确认是同一版本的完整音源。",
     ErrorCode.SOURCE_UNAVAILABLE: "音源服务暂时不可用，请稍后重试。",
     ErrorCode.CONVERSION_FAILED: "音频转换失败，请换一个音源后重试。",
+    ErrorCode.ORIGINAL_UNSUPPORTED: "暂不支持直接保存这种音轨，请在高级选项中改用 MP3。",
+    ErrorCode.NATIVE_UNAVAILABLE: "没有找到同一录音的原生 320 kbps MP3 或无损文件，未降级或转码。可在高级选项中更换输出格式。",
     ErrorCode.QUEUE_FULL: "当前任务较多，请稍后再试。",
     ErrorCode.RATE_LIMITED: "提交太频繁，请稍后再试。",
     ErrorCode.CANCELLED: "任务已取消。",

@@ -70,6 +70,9 @@ async def run_download_job(
     audio_sample_rate_hz: int,
     download_dir: Path,
     identity_cache: TrackIdentityCache | None = None,
+    *,
+    keep_original: bool = False,
+    quality_mode: str = "standard",
 ) -> None:
     job = JOBS[job_id]
     try:
@@ -94,7 +97,8 @@ async def run_download_job(
             artist_note = f" - {metadata.artist}" if metadata.artist else ""
             job.set_status("metadata", f"已识别：{metadata.title}{artist_note}{cache_note}")
 
-            job.set_status("downloading", "正在跨多个来源严格匹配同一首歌并下载")
+            job.set_status("downloading", "正在核对同一录音并检查原生 320 或无损文件" if quality_mode != "standard"
+                           else "正在跨多个来源严格匹配同一首歌并下载")
             async def download() -> dict:
                 return await run_download_worker(
                     metadata,
@@ -103,6 +107,8 @@ async def run_download_job(
                     job.id,
                     audio_bitrate_kbps=audio_bitrate_kbps,
                     audio_sample_rate_hz=audio_sample_rate_hz,
+                    keep_original=keep_original,
+                    quality_mode=quality_mode,
                 )
 
             job.result = await _run_with_retries(
@@ -114,7 +120,7 @@ async def run_download_job(
             if job.cancel_requested:
                 cleanup_job_outputs(download_dir, job.id)
                 raise _cancelled_error()
-            job.set_status("done", "MP3 已准备好")
+            job.set_status("done", "原始音轨已准备好" if keep_original or quality_mode != "standard" else "MP3 已准备好")
     except DownloadError as exc:
         if job.cancel_requested:
             exc = _cancelled_error()
