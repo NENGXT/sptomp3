@@ -19,7 +19,9 @@ from yt_dlp import YoutubeDL
 from .errors import ErrorCode
 from .models import Candidate, DownloadError, DownloadResult
 from .providers.native import USER_AGENT
-from .services.audio_validation import is_linear_pcm, probe_downloaded_audio, require_native_quality, validate_downloaded_audio
+from .services.audio_validation import (
+    SourceAudioProbes, is_linear_pcm, probe_downloaded_audio, require_native_quality, validate_downloaded_audio,
+)
 
 
 DOWNLOAD_SOCKET_TIMEOUT = 20
@@ -333,11 +335,13 @@ def download_mp3_from_local_file(
     source_url: str | None = None,
     keep_original: bool = False,
     native_only: bool = False,
+    source_probes: SourceAudioProbes | None = None,
 ) -> DownloadResult:
     audio_bitrate_kbps, audio_sample_rate_hz = normalize_audio_output_options(
         audio_bitrate_kbps, audio_sample_rate_hz,
     )
-    source_profile = probe_downloaded_audio(source_path, measure_bitrate=True)
+    source_profile = (source_probes.measure(source_path) if source_probes is not None
+                      else probe_downloaded_audio(source_path, measure_bitrate=True))
     codec = str(source_profile["codec"] or "")
     output_bitrate, output_sample_rate, output_mode = choose_audio_output_options(
         audio_bitrate_kbps, audio_sample_rate_hz, source_profile["bitrate_kbps"],
@@ -417,6 +421,8 @@ def download_mp3_from_local_file(
             or output_profile["bitrate_kbps"] != output_bitrate
         ):
             raise DownloadError("MP3 转换结果与所选码率或采样率不一致。")
+        if source_probes is not None:
+            source_probes.check_unchanged(source_path)
         staged.replace(file_path)
     except subprocess.TimeoutExpired as exc:
         raise DownloadError("音频转换超时。") from exc

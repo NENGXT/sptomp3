@@ -245,6 +245,51 @@ class AudioQualityTests(unittest.TestCase):
                 self.assertEqual(self.audio_hash(wanted), self.audio_hash(result.file_path))
         self.assertGreaterEqual(stream.call_count, 2)
 
+    def test_auto_scans_each_source_once_and_checks_output_independently(self) -> None:
+        from backend.services import audio_validation
+
+        metadata = TrackMetadata("Song", "Artist", "Album", 2, None, None, "link", "spotify")
+        sources = [self.make_source("low.mp3", "-b:a", "128k"), self.make_source("studio.flac")]
+        items = [provider_match_from_manifest_item({
+            "title": "Song", "artist": "Artist", "duration_seconds": 2,
+            "file_path": str(path), "download_authorized": True,
+        }, metadata) for path in sources]
+        with patch("backend.downloader.load_authorized_provider_manifest_matches", return_value=items), \
+             patch("backend.downloader.search_personal_library", return_value=[]), \
+             patch("backend.downloader.search_public_originals", side_effect=AssertionError), \
+             patch.object(audio_validation, "_probe", wraps=audio_validation._probe) as probe, \
+             patch.object(audio_validation, "_decoded_seconds", wraps=audio_validation._decoded_seconds) as decode:
+            result = download_mp3_for_track(metadata, self.output, quality_mode="auto")
+        scans = [call.args[0] for call in probe.call_args_list if "packet=size,duration_time" in call.args]
+        decode.assert_called_once()
+        staged = decode.call_args.args[0]
+        self.assertEqual(staged.parent, self.output)
+        self.assertCountEqual(scans, [*sources, staged])
+        self.assertEqual(result.file_path.read_bytes(), sources[1].read_bytes())
+
+    def test_auto_rejects_a_fallback_replaced_after_matching(self) -> None:
+        metadata = TrackMetadata("Song", "Artist", "Album", 2, None, None, "link", "spotify")
+        source = self.make_source("candidate.mp3", "-b:a", "128k", "-metadata", "title=Song")
+        replacement = self.make_source("other.mp3", "-b:a", "128k", "-metadata", "title=Live")
+        item = provider_match_from_manifest_item({
+            "title": "Song", "artist": "Artist", "duration_seconds": 2,
+            "file_path": str(source), "download_authorized": True,
+        }, metadata)
+
+        def replace_during_search(_):
+            replacement.replace(source)
+            return [], []
+
+        with patch("backend.downloader.load_authorized_provider_manifest_matches", return_value=[item]), \
+             patch("backend.downloader.search_personal_library", return_value=[]), \
+             patch("backend.downloader.search_public_originals", side_effect=replace_during_search), \
+             patch("backend.downloader._stream_attempts", return_value=[]):
+            with self.assertRaises(DownloadError) as error:
+                download_mp3_for_track(metadata, self.output, quality_mode="auto")
+        self.assertEqual(error.exception.code, ErrorCode.SOURCE_UNAVAILABLE)
+        self.assertTrue(error.exception.retryable)
+        self.assertFalse(list(self.output.iterdir()))
+
     def test_auto_does_not_stop_at_256_when_a_matching_source_has_320(self) -> None:
         metadata = TrackMetadata("Song", "Artist", "Album", 2, None, None, "link", "spotify")
         base = self.make_source("first.mp3", "-b:a", "256k")
@@ -383,6 +428,32 @@ class AudioQualityTests(unittest.TestCase):
         self.assertEqual(result.source_audio_codec, "opus")
         self.assertEqual(self.audio_hash(opus), self.audio_hash(result.file_path))
         self.assertEqual(list(self.output.iterdir()), [result.file_path])
+
+    def test_library_replacement_after_tag_read_uses_next_verified_source(self) -> None:
+        from backend.services.audio_validation import probe_downloaded_audio
+
+        metadata = TrackMetadata("Song", "Artist", "Album", 2, None, None, "link", "spotify")
+        song = self.make_source("Song.flac", "-metadata", "title=Song", "-metadata", "artist=Artist",
+                                "-metadata", "album=Album")
+        replacement = self.make_source("other.flac")
+        fallback = self.make_source("verified.mp3", "-b:a", "320k")
+        item = provider_match_from_manifest_item({
+            "title": "Song", "artist": "Artist", "duration_seconds": 2,
+            "file_path": str(fallback), "download_authorized": True,
+        }, metadata)
+
+        def swap_after_read(path):
+            tags = probe_downloaded_audio(path)
+            replacement.replace(song)
+            return tags
+
+        with patch.dict("os.environ", {"SPTOMP3_AUTHORIZED_AUDIO_DIR": str(self.root), "DLDL_MODE": "personal"}), \
+             patch("backend.providers.native.probe_downloaded_audio", side_effect=swap_after_read), \
+             patch("backend.downloader.load_authorized_provider_manifest_matches", return_value=[]), \
+             patch("backend.downloader.search_public_originals", return_value=([item], [])), \
+             self.assertLogs("backend.downloader", level="WARNING"):
+            result = download_mp3_for_track(metadata, self.output, quality_mode="strict")
+        self.assertEqual(result.file_path.read_bytes(), fallback.read_bytes())
 
     def test_personal_library_requires_tags_and_rejects_symlinks_and_shared_requests(self) -> None:
         from backend.providers.native import search_personal_library

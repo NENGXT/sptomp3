@@ -13,6 +13,31 @@ from ..models import DownloadError
 PREVIEW_MAX_SECONDS = 35
 
 
+class SourceAudioProbes:
+    """Reuse full source scans within one job. Never reuse measurements for a staged output."""
+
+    def __init__(self) -> None:
+        self._versions: dict[Path, tuple[int, ...]] = {}
+        self._profiles: dict[Path, dict[str, int | str | None]] = {}
+
+    def check_unchanged(self, path: Path) -> None:
+        try:
+            stat = path.stat()
+        except OSError as exc:
+            raise DownloadError("无法读取候选音频文件。", code=ErrorCode.SOURCE_UNAVAILABLE, retryable=True) from exc
+        version = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        if self._versions.setdefault(path, version) != version:
+            raise DownloadError("匹配期间源文件已变化，请重试。", code=ErrorCode.SOURCE_UNAVAILABLE, retryable=True)
+
+    def measure(self, path: Path) -> dict[str, int | str | None]:
+        self.check_unchanged(path)
+        if path not in self._profiles:
+            profile = probe_downloaded_audio(path, measure_bitrate=True)
+            self.check_unchanged(path)
+            self._profiles[path] = profile
+        return self._profiles[path]
+
+
 def is_linear_pcm(codec: str) -> bool:
     # A-law and mu-law are not linear PCM, even in a WAV container.
     return bool(re.fullmatch(r"pcm_(?:s(?:16|24|32|64)|f(?:32|64))(?:le|be)", codec))
@@ -44,11 +69,15 @@ def validate_downloaded_audio(
     *,
     verify_copy: bool = False,
     measure_bitrate: bool = False,
+    source_probes: SourceAudioProbes | None = None,
 ) -> dict[str, int | str | None]:
     if not file_path.exists() or not file_path.is_file() or file_path.stat().st_size == 0:
         raise DownloadError("生成的音频文件不存在或内容为空。")
 
-    profile = probe_downloaded_audio(file_path, measure_bitrate=measure_bitrate or verify_copy)
+    if source_probes is not None and not verify_copy:
+        profile = source_probes.measure(file_path)
+    else:
+        profile = probe_downloaded_audio(file_path, measure_bitrate=measure_bitrate or verify_copy)
     duration = profile.get("duration_seconds")
     if verify_copy:
         # Stream copy never decodes packets. A truncated FLAC can retain its full duration header.

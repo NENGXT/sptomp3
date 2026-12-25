@@ -16,7 +16,7 @@ import httpx
 from ..access import app_mode
 from ..errors import ErrorCode
 from ..models import DownloadError, ProviderMatch, TrackMetadata
-from ..services.audio_validation import probe_downloaded_audio
+from ..services.audio_validation import SourceAudioProbes, probe_downloaded_audio
 from ..text_matching import split_artist_names
 
 
@@ -83,7 +83,7 @@ def _close(metadata: TrackMetadata, seconds: int) -> bool:
     return bool(metadata.duration_seconds and seconds > 0 and abs(seconds - metadata.duration_seconds) <= 2)
 
 
-def search_personal_library(metadata: TrackMetadata) -> list[ProviderMatch]:
+def search_personal_library(metadata: TrackMetadata, probes: SourceAudioProbes | None = None) -> list[ProviderMatch]:
     """Only inspect an explicitly designated music library. Filenames are a prefilter, never proof."""
     configured = os.environ.get("SPTOMP3_AUTHORIZED_AUDIO_DIR")
     if not configured or app_mode() != "personal":
@@ -102,6 +102,8 @@ def search_personal_library(metadata: TrackMetadata) -> list[ProviderMatch]:
                 or (metadata.isrc and metadata.isrc.upper() in path.stem.upper())):
             continue
         try:
+            if probes is not None:
+                probes.check_unchanged(path)
             info = probe_downloaded_audio(path)
         except DownloadError as exc:
             logging.getLogger(__name__).warning("授权目录中的候选文件不可读 (%s)", exc.code.value)

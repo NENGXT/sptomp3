@@ -45,7 +45,7 @@ from .providers import ProviderAttempt, run_provider_attempts
 from .providers.native import (
     NETEASE_SEARCH_ENDPOINT, netease_download_allowed, same_recording_title, search_personal_library, search_public_originals,
 )
-from .services.audio_validation import probe_downloaded_audio, require_native_quality, validate_downloaded_audio
+from .services.audio_validation import SourceAudioProbes, require_native_quality, validate_downloaded_audio
 from .text_matching import artist_matches, normalize_for_match, normalized_tokens, split_artist_names
 
 
@@ -591,6 +591,7 @@ def _download_native(
 ) -> DownloadResult:
     failures: list[DownloadError] = []
     alternatives: list[tuple[int, Selection, Path, str]] = []
+    probes = SourceAudioProbes()
     # Leave time for a lower-rate original if a large master stalls.
     deadline = time.monotonic() + DOWNLOAD_TOTAL_TIMEOUT_SECONDS - (0 if strict else 60)
 
@@ -599,11 +600,12 @@ def _download_native(
             source, output_dir, base_name, metadata.title, metadata.artist, metadata.album,
             metadata.duration_seconds, metadata.thumbnail_url, metadata.isrc, metadata.metadata_source,
             selection.candidate.score, selection.candidate, source_url=url, native_only=native, keep_original=True,
+            source_probes=probes,
         )
         return replace(_with_selection(result, selection), quality_search_incomplete=bool(failures) and not native)
 
     def consider(selection: Selection, source: Path, url: str) -> DownloadResult | None:
-        profile = probe_downloaded_audio(source, measure_bitrate=True)
+        profile = probes.measure(source)
         embedded = profile["tag_isrc"]
         verified = _isrc_matches(metadata.isrc, embedded)
         if metadata.isrc and embedded and not verified:
@@ -633,12 +635,12 @@ def _download_native(
             else:
                 matches = load_authorized_provider_manifest_matches(metadata)
                 try:
-                    matches.extend(search_personal_library(metadata))
+                    matches.extend(search_personal_library(metadata, probes))
                 except DownloadError as exc:
                     failures.append(exc)
             candidates = [item for item in matches if _native_identity_matches(metadata, item, pending_duration=public)]
             if len(candidates) > 1:
-                candidates.sort(key=lambda item: (item.isrc_verified, _authorized_audio_quality(item)), reverse=True)
+                candidates.sort(key=lambda item: (item.isrc_verified, _authorized_audio_quality(item, probes)), reverse=True)
             for item in candidates:
                 try:
                     if public and item.provider == "netease":
@@ -646,7 +648,7 @@ def _download_native(
                     else:
                         source = files.enter_context(original_file(item.audio_url, output_dir, base_name, deadline=deadline))
                     if item.duration_seconds is None:
-                        item = replace(item, duration_seconds=probe_downloaded_audio(source)["duration_seconds"])
+                        item = replace(item, duration_seconds=probes.measure(source)["duration_seconds"])
                         if not _native_identity_matches(metadata, item):
                             continue
                     score = score_provider_match(metadata, item.title, item.artist, item.album, item.duration_seconds, item.isrc)
@@ -800,7 +802,9 @@ def collect_provider_matches(metadata: TrackMetadata) -> tuple[ProviderMatch, ..
     return tuple(matches)
 
 
-def _authorized_audio_quality(item: ProviderMatch) -> tuple[int, int, int, int]:
+def _authorized_audio_quality(
+    item: ProviderMatch, probes: SourceAudioProbes | None = None,
+) -> tuple[int, int, int, int]:
     url = item.audio_url or ""
     if url.lower().startswith(("https://", "http://")):
         # Don't download multiple files to rank them. Verify the chosen stream after download.
@@ -810,7 +814,7 @@ def _authorized_audio_quality(item: ProviderMatch) -> tuple[int, int, int, int]:
     if local is None:
         return -1, 0, 0, 0
     try:
-        audio = validate_downloaded_audio(local, item.duration_seconds, measure_bitrate=True)
+        audio = validate_downloaded_audio(local, item.duration_seconds, measure_bitrate=True, source_probes=probes)
     except DownloadError as exc:
         logging.getLogger(__name__).warning("授权音源检查失败，降低该候选优先级 (%s)", exc.code.value)
         return -1, 0, 0, 0
